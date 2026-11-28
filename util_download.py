@@ -14,6 +14,8 @@ import hashlib
 import threading
 import time
 import uuid
+from datetime import datetime
+from sqlalchemy import and_, or_
 from urllib.parse import quote, urlsplit
 
 import sys
@@ -21,7 +23,7 @@ import sys
 from .setup import *
 from .util_base import FeederUtil
 from .util_upload import UploadUtil
-from .worker.rclone_logging import redact_log
+
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if PLUGIN_DIR not in sys.path:
@@ -64,6 +66,7 @@ class BaseDownloadEngine:
     ENGINE_ID = "base"
     status_list_complete = True
     REGISTRATION_HASH_LOOKUP = False
+    DIRECT_URL_SUPPORTED = False
     ENGINE_NAME = "Base Engine"
     OUTPUT_TYPE = "local"
     SUPPORTED_PROTOCOLS = ["magnet"]
@@ -75,6 +78,10 @@ class BaseDownloadEngine:
         self.enabled = bool(self.config.get('enabled', True))
 
     def add_magnet(self, link: str, title: str = None, upload_path: str = None) -> tuple[bool, str, str]:
+        raise NotImplementedError
+
+    def direct_url_files(self, item, relative_paths=None) -> list[dict]:
+        """선택 기능: 실제 전송 시작 시 상대 경로·크기·URL·헤더 목록을 발급한다."""
         raise NotImplementedError
 
     def get_status(self, task_ids: list[str] = None) -> tuple[list[dict], str]:
@@ -155,8 +162,9 @@ class QBittorrentEngine(BaseDownloadEngine):
 
     def _api_error(self, response):
         if response.status_code == 401:
+            logger.warning('[QBittorrentEngine] HTTP 401\n%s', response.text)
             return {'category': 'authentication', 'scope': 'engine', 'code': 'AUTH_UNAUTHORIZED',
-                    'action': 'disable_engine', 'origin': 'service_api', 'message': '인증 오류 (401)'}
+                    'action': 'disable_engine', 'origin': 'service_api', 'message': '인증 오류 (401)', 'raw_response': response.text}
         return None
 
     def _get_session(self) -> requests.Session | None:
@@ -259,6 +267,7 @@ class QBittorrentEngine(BaseDownloadEngine):
                 ret.append({
                     'task_id': t_hash,
                     'statusCode': state,
+                    'raw_status': dict(t),
                     'hash': t_hash,
                     'status': std_status,
                     'filename': fname,
@@ -298,17 +307,20 @@ class QBittorrentEngine(BaseDownloadEngine):
 
 
 class PikPakEngine(BaseDownloadEngine):
+    DIRECT_URL_SUPPORTED = True
     """작업 관리는 HTTP API, 완료된 파일 전송은 Rclone 리모트로 처리한다."""
     ENGINE_ID = 'pikpak'
     ENGINE_NAME = 'PikPak'
     OUTPUT_TYPE = 'remote_cloud'
-    SUPPORTED_PROTOCOLS = ['magnet']
+    SUPPORTED_PROTOCOLS = ['magnet', 'ed2k']
     CONFIG_SCHEMA = [
         {'name': 'username', 'label': 'PikPak 계정', 'type': 'text', 'desc': 'Rclone 인증 사용 시 선택 사항입니다. 입력하면 리모트 계정과 일치해야 합니다.'},
         {'name': 'password', 'label': '비밀번호', 'type': 'password', 'desc': 'Rclone 리모트가 없는 기존 직접 로그인에서만 필요합니다.'},
         {'name': 'remote_name', 'label': 'Rclone 리모트명', 'type': 'text', 'default': 'pikpak',
          'desc': 'Feeder 관리 계정과 Rclone 리모트의 PikPak 계정이 같아야 합니다.'},
-        {'name': 'parent_id', 'label': '다운로드 폴더 ID', 'type': 'text', 'desc': '비워두면 PikPak 기본 다운로드 폴더를 사용합니다.'},
+        {'name': 'download_root', 'label': '다운로드 경로 루트', 'type': 'text', 'default': '',
+         'placeholder': '비워두면 리모트 루트 바로 아래 프로필 폴더 사용',
+         'desc': 'PikPak 원본 저장 경로입니다. 목적지 임시 업로드·최종 이동 루트와 독립적으로 사용합니다.'},
         {'name': 'cached_only', 'label': '캐시된 항목만 다운로드', 'type': 'checkbox', 'default': True,
          'desc': 'PikPak 인덱스에서 모든 파일의 캐시가 확인된 마그넷만 등록합니다. OFF면 기존 VIP 범위에서 일반 등록합니다.'},
         {'name': 'max_active_tasks', 'label': '동시 다운로드 큐 제한', 'type': 'number', 'default': 0, 'min': 0,
@@ -383,10 +395,6 @@ class PikPakEngine(BaseDownloadEngine):
                 raise ValueError()
         except (ValueError, TypeError, AttributeError, OverflowError):
             raise RuntimeError('PikPak Rclone 토큰 정보 읽기 실패') from None
-        # Rclone이 교체/폐기할 값도 기존 진단 마스킹 경로에만 보관한다.
-        DownloadUtil.engine_error_detail(self, '', sensitive_values={
-            'token': token, 'captcha': captcha, 'identity': {
-                'device_id': device, 'user': user, 'password': section.get('pass', '')}})
         sub = ''
         try:
             payload = access.split('.')[1]
@@ -487,14 +495,10 @@ class PikPakEngine(BaseDownloadEngine):
 
     @staticmethod
     def _captcha_diagnostic(method, path, code, stage):
-        path = re.sub(r'^(/drive/v1/(?:files|tasks))/.*', r'\1/:id', urlsplit(path).path)
-        code = str(code)
-        safe_code = code if re.fullmatch(r'[0-9]{1,6}', code) else 'unknown'
-        logger.warning('[PikPak] %s %s · error_code=%s · 캡차 %s', method, path, safe_code, stage)
+        logger.warning('[PikPak] %s %s · error_code=%s · 캡차 %s', method, path, code, stage)
 
     def _http(self, method, url, **kwargs):
         self._captcha_invalid = False
-        DownloadUtil.engine_error_detail(self, '', sensitive_values=kwargs)
         registration = (method == 'POST' and urlsplit(url).path == '/drive/v1/files' and
                         (kwargs.get('json') or {}).get('kind') != 'drive#folder')
         if registration:
@@ -508,23 +512,36 @@ class PikPakEngine(BaseDownloadEngine):
             response = requests.request(method, url, headers=headers, timeout=30, **kwargs)
             try:
                 data = response.json() if response.content else {}
-            except ValueError:
+            except ValueError as exc:
                 if response.status_code != 401:
                     raise
+                DownloadUtil.log_engine_error(self, f'{method} {url} · HTTP 401 응답 파싱',
+                    f'{type(exc).__name__}: {exc}\n{response.text}')
                 data = {}
         except (requests.RequestException, ValueError) as exc:
             code = f'HTTP {response.status_code}' if response is not None else '응답 미수신'
             detail = DownloadUtil.registration_exception(self, exc, submitted=registration,
-                operation=f'{method} {urlsplit(url).hostname}{urlsplit(url).path} · {code}')
-            raise RuntimeError(f'PikPak {method} {urlsplit(url).hostname}{urlsplit(url).path} · {code}: {detail}') from None
-        DownloadUtil.engine_error_detail(self, '', sensitive_values=data)
+                operation=f'{method} {url} · {code}' + (f'\n응답 본문: {response.text}' if response is not None else ''))
+            raise RuntimeError(f'PikPak {method} {url} · {code}: {detail}') from None
         reason = data.get('error') if isinstance(data, dict) else None
-        diagnostic = {key: data[key] for key in ('error', 'error_code', 'code', 'error_description', 'message')
-                      if isinstance(data, dict) and key in data}
+
         detail = ''
         if not 200 <= response.status_code < 300 or reason or not isinstance(data, dict):
-            detail = DownloadUtil.log_engine_error(self, f'{method} {urlsplit(url).path}',
-                f'HTTP {response.status_code}: {json.dumps(diagnostic, ensure_ascii=False)}')
+            description = str(data.get('error_description') or '') if isinstance(data, dict) else ''
+            missing_parent = str(reason).lower() in ('not_found', 'file_not_found', 'parent_not_found')
+            missing_parent = missing_parent or (reason == 'invalid_argument' and 'parent_id' in description.lower() and
+                re.search(r'invalid|not found|does not exist', description, re.IGNORECASE))
+            missing_file = (response.status_code == 404 and method == 'GET' and
+                            urlsplit(url).path.startswith('/drive/v1/files/'))
+            if missing_parent or missing_file:
+                rejected = (kwargs.get('json') or {}).get('parent_id') or (kwargs.get('params') or {}).get('parent_id')
+                if not rejected and method == 'GET' and urlsplit(url).path.startswith('/drive/v1/files/'):
+                    from urllib.parse import unquote
+                    rejected = unquote(urlsplit(url).path.rsplit('/', 1)[-1])
+                if rejected:
+                    self._forget_profile_parent(str(rejected))
+            detail = DownloadUtil.log_engine_error(self, f'{method} {url}',
+                f'HTTP {response.status_code}: {response.text}')
             self._registration_failure = {'kind': 'transient',
                 'not_submitted': not registration or response.status_code < 500}
             if registration and str(reason).lower() in ('invalid_argument', 'invalid_url', 'invalid_magnet', 'unsupported_protocol'):
@@ -540,6 +557,7 @@ class PikPakEngine(BaseDownloadEngine):
         if response.status_code == 401 or reason in ('account_locked', 'account_banned', 'user_locked', 'user_banned'):
             code = 'AUTH_ACCOUNT_LOCKED' if reason in ('account_locked', 'account_banned', 'user_locked', 'user_banned') else 'HTTP_401'
             message = 'PikPak API 인증 오류 (401)' if code == 'HTTP_401' else 'PikPak 계정 잠금/정지'
+            message += '\n' + detail
             self._auth_error = (message, dict(category='authentication', scope='engine', code=code,
                 action='disable_engine', origin='service_api'))
             raise RuntimeError(message)
@@ -704,8 +722,33 @@ class PikPakEngine(BaseDownloadEngine):
         success = state['state'] != 'unknown'
         return success, ('PikPak API 연결 성공 · ' if success else '') + self.vip_summary(state)
 
+    @staticmethod
+    def task_infohash(task):
+        """명시된 magnet/ED2K 원본 해시만 읽고 파일 GCID는 사용하지 않는다."""
+        values = [task.get('infohash'), task.get('info_hash')]
+        url = (task.get('params') or {}).get('url')
+        if isinstance(url, str) and url.startswith(('magnet:', 'ed2k://')):
+            values.append(url)
+        hashes = set()
+        for value in values:
+            if not value:
+                continue
+            if not isinstance(value, str):
+                raise RuntimeError('PikPak 원본 토렌트 해시 형식 확인 불가')
+            normalized = FeederUtil.extract_info_hash(str(value))
+            if not normalized and re.fullmatch(r'(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{40})', value):
+                normalized = str(value).lower()
+            if not normalized or not re.fullmatch(r'(?:[0-9a-f]{32}|[0-9a-f]{40})', normalized.lower()):
+                if value.startswith(('magnet:', 'ed2k://')) or value in (task.get('infohash'), task.get('info_hash')):
+                    raise RuntimeError('PikPak 원본 토렌트 해시 형식 확인 불가')
+                continue
+            hashes.add(normalized.lower())
+        if len(hashes) > 1:
+            raise RuntimeError('PikPak 작업 원본 식별자 충돌')
+        return next(iter(hashes), '')
+
     def cached_magnet(self, link):
-        """작업을 만들지 않고 전체 파일의 캐시 유무만 확인한다."""
+        """작업을 만들지 않고 주요 영상의 캐시를 확인한다. 비영상은 기존 전체 파일 기준을 유지한다."""
         if str(self.config.get('cached_only', True)).strip().lower() in ('false', '0', 'off', 'no'):
             return 'cached', ''
         try:
@@ -716,7 +759,7 @@ class PikPakEngine(BaseDownloadEngine):
                 raise RuntimeError('PikPak 캐시 응답 형식 확인 불가')
             if response.get('next_page_token'):
                 raise RuntimeError('PikPak 캐시 응답 목록이 완전하지 않습니다.')
-            pending, files, missing = [listing], 0, False
+            pending, files = [listing], []
             while pending:
                 FeederUtil.cooperate()
                 directory = pending.pop()
@@ -746,9 +789,20 @@ class PikPakEngine(BaseDownloadEngine):
                         gcid = meta.get('hash')
                         if gcid not in (None, '') and (not isinstance(gcid, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', gcid)):
                             raise RuntimeError('PikPak 캐시 hash 형식 확인 불가')
-                        files += 1
-                        missing = missing or not gcid
-            return ('miss', 'PikPak 캐시 미충족: 전체 파일이 캐시되지 않았습니다.') if missing or not files else ('cached', '')
+                        files.append((entry['name'], int(size), gcid))
+            # FileDedup과 같은 확장자를 쓰되, 순환 import와 중복 판정 설정 의존은 만들지 않는다.
+            video_extensions = {'.mp4', '.mkv', '.avi', '.mov', '.m4v', '.wmv', '.ts', '.m2ts', '.webm', '.mpg', '.mpeg'}
+            videos = [file for file in files if os.path.splitext(file[0])[1].lower() in video_extensions]
+            if videos:
+                selected = [file for file in videos if file[1] >= 100 * 1024 * 1024]
+                if not selected:
+                    largest = max(file[1] for file in videos)
+                    selected = [file for file in videos if file[1] == largest]
+                message = 'PikPak 캐시 미충족: 주요 영상이 캐시되지 않았습니다.'
+            else:
+                selected = files
+                message = 'PikPak 캐시 미충족: 파일이 캐시되지 않았습니다.'
+            return ('miss', message) if not selected or any(not file[2] for file in selected) else ('cached', '')
         except Exception as exc:
             return 'unknown', 'PikPak 캐시 확인 불가: ' + DownloadUtil.engine_error_detail(self, exc)
 
@@ -763,8 +817,9 @@ class PikPakEngine(BaseDownloadEngine):
             for entry in data['files']:
                 if not isinstance(entry, dict) or not entry.get('id') or str(entry.get('parent_id') or '') != str(parent):
                     raise RuntimeError('PikPak 폴더 부모 ID 확인 불가')
-                if not entry.get('trashed'):
-                    rows.append(entry)
+                if entry.get('trashed'):
+                    raise RuntimeError('PikPak 폴더 목록에 삭제 객체가 포함되어 있습니다.')
+                rows.append(entry)
             token = data.get('next_page_token') or ''
             if not token:
                 return rows
@@ -773,24 +828,51 @@ class PikPakEngine(BaseDownloadEngine):
             seen.add(token)
 
     def _download_root(self):
-        parent = str(self.config.get('parent_id') or '').strip()
-        if parent:
-            node = self._request('GET', '/drive/v1/files/' + quote(parent, safe=''))
-            if str(node.get('id') or '') != parent or node.get('kind') != 'drive#folder' or node.get('trashed'):
-                raise RuntimeError('PikPak 다운로드 루트 ID 확인 불가')
-            return parent
-        roots = [node for node in self._api_children('') if node.get('folder_type') == 'DOWNLOAD' and node.get('kind') == 'drive#folder']
-        if len(roots) != 1:
-            raise RuntimeError('PikPak 기본 다운로드 폴더 ID 확인 불가')
-        return str(roots[0]['id'])
+        """선택한 Rclone 리모트와 같은 루트를 사용하며 pseudo-root는 빈 API 부모다."""
+        conf = P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path', '')
+        parser = configparser.RawConfigParser(interpolation=None)
+        if conf:
+            try:
+                parser.read(conf, encoding='utf-8')
+            except (OSError, UnicodeError, configparser.Error):
+                raise RuntimeError('PikPak Rclone 루트 설정 읽기 실패') from None
+        root = parser.get(self.remote_name, 'root_folder_id', fallback='').strip()
+        self._source_conf = os.path.abspath(conf) if conf else ''
+        self._source_root = '' if root == 'root' else root
+        return self._source_root
+
+    def _profile_parent_cache_key(self, path):
+        return (self._source_conf, self.remote_name, self._source_root or 'root',
+                str(self.session.get('sub') or ''), str(self.session.get('user') or self.username).lower(), path)
+
+    def _forget_profile_parent(self, parent):
+        """API가 명시적으로 거부한 현재 루트의 최종 폴더 ID만 무효화한다."""
+        if not hasattr(self, '_source_root'):
+            return
+        with self._session_lock:
+            prefix = self._profile_parent_cache_key('')[:-1]
+            cache = self.session.get('profile_parents', {})
+            for key, value in list(cache.items()):
+                if key[:-1] == prefix and value[0] == parent:
+                    cache.pop(key, None)
 
     def _profile_parent(self, upload_path, create=True):
         path = str(upload_path or '').strip('/')
         error = FeederUtil.relative_path_error(path) if path else None
         if error:
             raise RuntimeError(error)
+        with self._session_lock:
+            self._select_auth()
         parent = self._download_root()
+        with self._session_lock:
+            cached = self.session.get('profile_parents', {}).get(self._profile_parent_cache_key(path))
+            if cached is not None:
+                return cached[0], set(cached[1])
         protected = {parent}
+        if parent:
+            node = self._request('GET', '/drive/v1/files/' + quote(parent, safe=''))
+            if str(node.get('id') or '') != parent or node.get('kind') != 'drive#folder' or node.get('trashed'):
+                raise RuntimeError('PikPak Rclone 루트 ID 확인 불가')
         for part in path.split('/') if path else []:
             matches = [node for node in self._api_children(parent) if node.get('name') == part]
             if not matches and create:
@@ -806,6 +888,8 @@ class PikPakEngine(BaseDownloadEngine):
                 raise RuntimeError('PikPak 프로필 폴더 ID 확인 불가')
             parent = str(matches[0]['id'])
             protected.add(parent)
+        with self._session_lock:
+            self.session.setdefault('profile_parents', {})[self._profile_parent_cache_key(path)] = (parent, frozenset(protected))
         return parent, protected
 
     def _rclone_entries(self, path):
@@ -839,9 +923,11 @@ class PikPakEngine(BaseDownloadEngine):
 
     def add_magnet(self, link, title=None, upload_path=None, new_registration=False, vip_snapshot=None):
         self._registration_sent = False
-        if not str(link).startswith('magnet:'):
+        self._registration_received_task_id = None
+        ed2k = re.fullmatch(r'ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-fA-F0-9]{32}\|(?:[^\r\n]*\|)?/', str(link))
+        if not str(link).startswith('magnet:') and not ed2k:
             self._registration_failure = {'kind': 'permanent', 'not_submitted': True}
-            return False, '', 'PikPak은 마그넷 링크만 지원합니다.'
+            return False, '', 'PikPak은 마그넷 또는 유효한 ED2K 파일 링크를 지원합니다.'
         payload = {'kind': 'drive#file', 'upload_type': 'UPLOAD_TYPE_URL', 'url': {'url': link}}
         if title:
             payload['name'] = title
@@ -854,10 +940,12 @@ class PikPakEngine(BaseDownloadEngine):
                     self._registration_failure = {'kind': 'transient', 'not_submitted': True}
                     return False, '', self.vip_summary(vip)
             data = self._request('POST', '/drive/v1/files', json=payload)
-            task_id = (data.get('task') or {}).get('id')
+            task = data.get('task') or {}
+            task_id = task.get('id')
             if not task_id:
                 self._registration_failure = {'kind': 'unknown', 'not_submitted': False}
                 raise RuntimeError('PikPak 등록 응답에 작업 ID가 없습니다.')
+            self._registration_received_task_id = str(task_id)
             return True, str(task_id), ''
         except RuntimeError as exc:
             if not getattr(self, '_registration_failure', None):
@@ -865,56 +953,35 @@ class PikPakEngine(BaseDownloadEngine):
                                               'not_submitted': not self._registration_sent}
             return False, '', DownloadUtil.engine_error_detail(self, exc)
 
-    def _file_path(self, file_id, _root=False):
+    def _file_path(self, file_id):
         chain, seen = [], set()
         leaf = None
-        conf = self.rclone_conf or P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path', '')
-        parser = configparser.RawConfigParser(interpolation=None)
-        if conf:
-            parser.read(conf, encoding='utf-8')
-        remote_root = parser.get(self.remote_name, 'root_folder_id', fallback='')
-        download_root = self._download_root()
-        original_id = str(file_id or '')
-        if original_id == download_root and not _root:
+        remote_root = self._download_root()
+        if str(file_id or '') in ('', remote_root, 'root'):
             raise RuntimeError('PikPak 완료 파일 ID 준비 대기')
-        if _root and original_id == remote_root:
-            return self._request('GET', '/drive/v1/files/' + quote(original_id, safe='')), self.remote_name + ':'
-        try:
-            while file_id:
-                file_id = str(file_id)
-                if remote_root and file_id == remote_root:
-                    break
-                if file_id in seen:
-                    raise RuntimeError('PikPak 파일 부모 경로를 확인하지 못했습니다.')
-                seen.add(file_id)
-                meta = self._request('GET', '/drive/v1/files/' + quote(str(file_id), safe=''))
-                if (str(meta.get('id') or '') != file_id or not meta.get('name') or meta.get('trashed') or
-                        meta.get('kind') not in ('drive#file', 'drive#folder')):
-                    raise RuntimeError('PikPak 완료 파일 경로 준비 대기')
-                leaf = leaf or meta
-                chain.append(meta)
-                file_id = meta.get('parent_id')
-            if (not chain or download_root not in seen | {remote_root} or
-                    (remote_root and str(file_id or '') != remote_root)):
-                raise RuntimeError('PikPak 완료 파일 ID 준비 대기')
-            path = ''
-            for meta in reversed(chain):
-                name = self._rclone_child(self._rclone_entries(path), meta['id'], meta['kind'])
-                path = path + '/' + name if path else name
-            return leaf, self.remote_name + ':' + path
-        except RuntimeError as original_error:
-            if _root or not leaf:
-                raise
-            # 예상 위치에 없을 때만 같은 다운로드 루트의 직계 하위에서 같은 ID를 찾는다.
-            _, root_source = self._file_path(download_root, _root=True)
-            root_path = root_source[len(self.remote_name) + 1:]
-            try:
-                name = self._rclone_child(self._rclone_entries(root_path), original_id, leaf['kind'])
-            except RuntimeError:
-                raise original_error
-            return leaf, root_source + ('/' if root_path else '') + name
+        while file_id and str(file_id) != remote_root:
+            file_id = str(file_id)
+            if file_id in seen:
+                raise RuntimeError('PikPak 파일 부모 경로를 확인하지 못했습니다.')
+            seen.add(file_id)
+            meta = self._request('GET', '/drive/v1/files/' + quote(file_id, safe=''))
+            if (str(meta.get('id') or '') != file_id or not meta.get('name') or meta.get('trashed') or
+                    meta.get('kind') not in ('drive#file', 'drive#folder')):
+                raise RuntimeError('PikPak 완료 파일 경로 준비 대기')
+            leaf = leaf or meta
+            chain.append(meta)
+            file_id = meta.get('parent_id')
+        if not chain or str(file_id or '') != remote_root:
+            raise RuntimeError('PikPak 완료 파일 ID 준비 대기')
+        path = ''
+        for meta in reversed(chain):
+            name = self._rclone_child(self._rclone_entries(path), meta['id'], meta['kind'])
+            path = path + '/' + name if path else name
+        return leaf, self.remote_name + ':' + path
 
-    def get_status(self, task_ids=None, resolve_paths=True):
+    def get_status(self, task_ids=None, resolve_paths=None):
+        if resolve_paths is None:
+            resolve_paths = not DownloadUtil.direct_url_enabled(self)
         self.status_list_complete = False
         rows, token, seen = [], '', set()
         try:
@@ -943,11 +1010,16 @@ class PikPakEngine(BaseDownloadEngine):
                             size = int(meta.get('size') or size)
                         except Exception as exc:
                             # 다운로드 완료 판정과 업로드용 경로 준비를 분리한다.
-                            path_error = redact_log(DownloadUtil.engine_error_detail(self, exc))
-                    rows.append(dict(task_id=str(task['id']), hash='', filename=name, file_size=size,
+                            detail = DownloadUtil.log_engine_error(self, f'파일 경로 조회 · task_id={task.get("id")} file_id={task.get("file_id")}', exc)
+                            path_error = str(detail)
+                    rows.append(dict(task_id=str(task['id']), hash=self.task_infohash(task), filename=name, file_size=size,
                         downloaded_bytes=int(size * progress / 100), download_speed=0, progress=progress,
-                        status=status, source_path=source, source_file_id=meta.get('id') or task.get('file_id'), source_kind=meta.get('kind'),
-                        error_message=path_error or ('PikPak 다운로드 작업 오류' if status == 'error' else '')))
+                        status=status, source_path=source, source_file_id=task.get('file_id'), source_kind=meta.get('kind'),
+                        phase=phase, raw_status=dict(task),
+                        error_message=path_error or (
+                            str(task.get('error_message') or task.get('error') or task.get('message') or '')
+                            if status != 'completed' else ''
+                        )))
                 token = data.get('next_page_token') or ''
                 if not token:
                     self.status_list_complete = True
@@ -957,9 +1029,123 @@ class PikPakEngine(BaseDownloadEngine):
                 seen.add(token)
             return rows, ''
         except (RuntimeError, ValueError, TypeError, KeyError) as exc:
-            return rows, DownloadUtil.engine_error_detail(self, exc) if isinstance(exc, RuntimeError) else 'PikPak 작업 메타데이터 확인 실패'
+            if not isinstance(exc, RuntimeError):
+                context = json.dumps(task, ensure_ascii=False) if isinstance(locals().get('task'), dict) else ''
+                DownloadUtil.log_engine_error(self, 'get_status 응답 처리', f'{type(exc).__name__}: {exc}\n오류 작업: {context}')
+            return rows, DownloadUtil.engine_error_detail(self, exc)
 
-    def delete_completed_source(self, task_id, upload_path='', expected_source=None):
+    def completed_url_source(self, row, item):
+        """저장된 작업 ID와 완료 응답의 원본 파일 ID를 확인한다."""
+        file_id = str(row.get('source_file_id') or '')
+        if (DownloadUtil.match_download_source(self, item, row) is not True or
+                row.get('status') != 'completed' or row.get('phase', 'PHASE_TYPE_COMPLETE') != 'PHASE_TYPE_COMPLETE' or
+                not file_id):
+            raise RuntimeError('PikPak 완료 작업/결과 ID 확인 불가')
+        source = DownloadUtil.saved_source(item)
+        upload_path = FeederUtil.get_download_source_subpath(item)
+        if not isinstance(upload_path, str):
+            raise RuntimeError('PikPak 원본 등록 경로 확인 필요')
+        return dict(source, engine_name=self.name, task_id=str(row['task_id']),
+                    upload_path=upload_path, source_file_id=file_id)
+
+    def _direct_url_tree(self, item, row=None):
+        if row is None:
+            task_id = DownloadUtil.pikpak_task_id(self, item)
+            if not task_id:
+                raise RuntimeError('PikPak 저장 작업 ID 확인 필요')
+            rows, error = self.get_status([task_id], resolve_paths=False)
+            matches = [r for r in rows if str(r.get('task_id')) == task_id]
+            if error or len(matches) != 1:
+                raise RuntimeError(error or 'PikPak 완료 작업 ID 확인 불가')
+            row = matches[0]
+        source = self.completed_url_source(row, item)
+        root = self._request('GET', '/drive/v1/files/' + quote(source['source_file_id'], safe=''))
+        if (str(root.get('id') or '') != source['source_file_id'] or
+                (source.get('source_kind') and source['source_kind'] != root.get('kind')) or
+                (row.get('source_kind') and row['source_kind'] != root.get('kind'))):
+            raise RuntimeError('PikPak 완료 결과 객체 ID/종류 불일치')
+        parent, _ = self._profile_parent(source['upload_path'], create=False)
+        pending = [(root, '', parent)]
+        files, seen = [], set()
+        while pending:
+            FeederUtil.cooperate()
+            node, relative, parent = pending.pop()
+            identity = str(node.get('id') or '')
+            detail = node if node is root else self._request('GET', '/drive/v1/files/' + quote(identity, safe=''))
+            task_id = (detail.get('params') or {}).get('task_id')
+            if (not identity or identity in seen or str(detail.get('id') or '') != identity or
+                    str(detail.get('parent_id') or '') != parent or detail.get('trashed') or
+                    detail.get('kind') != node.get('kind') or detail.get('phase') not in (None, 'PHASE_TYPE_COMPLETE') or
+                    (task_id and str(task_id) != source['task_id'])):
+                raise RuntimeError('PikPak 결과물 ID/부모/상태 불일치')
+            seen.add(identity)
+            if detail.get('kind') == 'drive#folder':
+                for child in self._api_children(identity):
+                    pending.append((child, '/'.join(p for p in (relative, child['name']) if p), identity))
+            elif detail.get('kind') == 'drive#file':
+                files.append(dict(relative_path=relative or detail['name'], size=int(detail['size']), file_id=identity))
+            else:
+                raise RuntimeError('PikPak 결과물 종류 미확인')
+        if not files:
+            raise RuntimeError('PikPak 결과 파일 미준비')
+        return root, files
+
+    def direct_url_files(self, item, relative_paths=None):
+        _, files = self._direct_url_tree(item)
+        result = []
+        for entry in DownloadUtil.select_direct_files(files, relative_paths):
+            info = self._request('GET', '/drive/v1/files/' + quote(entry['file_id'], safe=''),
+                params={'usage': 'FETCH'})
+            link = (info.get('links') or {}).get('application/octet-stream') or {}
+            url = info.get('web_content_link') or link.get('url')
+            if not url:
+                raise RuntimeError('PikPak 원본 다운로드 링크가 없습니다.')
+            result.append(dict(relative_path=entry['relative_path'], size=entry['size'], url=url,
+                               headers=link.get('headers') or {}))
+        return result
+
+    def verified_completed_source(self, row, item):
+        source = self.completed_url_source(row, item)
+        file_id = source['source_file_id']
+        if row.get('source_path') and row.get('source_kind'):
+            leaf = dict(id=file_id, kind=row['source_kind'], name=row['filename'], size=row.get('file_size'))
+            path = row['source_path']
+        elif row.get('error_message'):
+            raise RuntimeError(row['error_message'])
+        else:
+            leaf, path = self._file_path(file_id)
+        if (str(leaf.get('id') or '') != file_id or
+                (source.get('source_kind') and source['source_kind'] != leaf.get('kind')) or
+                (row.get('source_kind') and row['source_kind'] != leaf.get('kind'))):
+            raise RuntimeError('PikPak 결과 객체 ID/종류 불일치')
+        return leaf, path
+
+    def delete_download_source(self, item):
+        """수동 초기화에서 기록된 다운로드 결과 하나만 영구 삭제한다."""
+        source = DownloadUtil.saved_source(item)
+        path = source.get('source_path') or item.local_path or ''
+        kind = source.get('source_kind')
+        if source.get('source_file_id') and (not path.startswith(self.remote_name + ':') or not path.split(':', 1)[1].strip('/')):
+            leaf, path = self._file_path(source['source_file_id'])
+            kind = leaf['kind']
+        if not path.startswith(self.remote_name + ':') or not path.split(':', 1)[1].strip('/'):
+            raise RuntimeError('PikPak 다운로드 결과 경로가 없어 파일 삭제를 수행하지 못했습니다.')
+        relative = path.split(':', 1)[1].strip('/')
+        parent = str(source.get('upload_path') or item.gdrive_upload_path or '').strip('/')
+        if relative == parent or parent.startswith(relative + '/'):
+            raise RuntimeError('PikPak 공용 다운로드 부모는 삭제하지 않습니다.')
+        single = kind == 'drive#file' or (not kind and DownloadUtil.is_single_file(item.file_name or '', path))
+        cmd = ['rclone', 'deletefile' if single else 'purge', path, '--pikpak-use-trash=false']
+        conf = self.rclone_conf or P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path', '')
+        if conf:
+            cmd.extend(['--config', conf])
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                encoding='utf-8', errors='replace', timeout=300, shell=False)
+        if result.returncode:
+            raise RuntimeError(f'PikPak 다운로드 결과 삭제 실패: {result.stderr}')
+        return True
+
+    def delete_completed_source(self, task_id, upload_path='', expected_source=None, item=None, transfer_completed=False):
         """최종 업로드 성공 호출자만 사용하는 단일 원본 영구 삭제. 이력 삭제와 분리한다."""
         try:
             rows, error = self.get_status([str(task_id)])
@@ -967,31 +1153,21 @@ class PikPakEngine(BaseDownloadEngine):
             if error or len(matches) != 1:
                 raise RuntimeError(error or 'PikPak 완료 작업 원본 확인 불가')
             row = matches[0]
-            file_id, kind, source = row.get('source_file_id'), row.get('source_kind'), row.get('source_path')
+            if item is None or (not transfer_completed and (item.upload_state or {}).get('phase') != 'moved'):
+                raise RuntimeError('PikPak 원본 삭제에는 최종 이송 성공이 필요합니다.')
+            leaf, source = self.verified_completed_source(row, item)
+            file_id, kind = leaf.get('id'), leaf.get('kind')
             if not file_id or kind not in ('drive#file', 'drive#folder') or not source or (expected_source and source != expected_source):
                 raise RuntimeError('PikPak 완료 원본 ID/경로가 일치하지 않습니다.')
             parent, protected = self._profile_parent(upload_path, create=False)
-            root = self._download_root()
             leaf, resolved = self._file_path(file_id)
-            if (str(file_id) in protected or str(leaf.get('parent_id') or '') not in {root, parent} or resolved != source):
+            if (str(file_id) in protected or str(leaf.get('parent_id') or '') != parent or resolved != source):
                 raise RuntimeError('PikPak 공용 부모 또는 예상 위치 밖 원본은 삭제하지 않습니다.')
             if kind == 'drive#folder':
-                folders, visited = [str(file_id)], set()
-                while folders:
-                    folder = folders.pop()
-                    if folder in visited:
-                        raise RuntimeError('PikPak 원본 폴더 귀속 확인 불가')
-                    visited.add(folder)
-                    for child in self._api_children(folder):
-                        if child.get('kind') == 'drive#folder':
-                            folders.append(str(child['id']))
-                        elif child.get('kind') == 'drive#file':
-                            detail = self._request('GET', '/drive/v1/files/' + quote(str(child['id']), safe=''))
-                            if (str(detail.get('id') or '') != str(child['id']) or str(detail.get('parent_id') or '') != folder or
-                                    str((detail.get('params') or {}).get('task_id') or '') != str(task_id)):
-                                raise RuntimeError('PikPak 원본 폴더에 작업 귀속을 확인하지 못한 파일이 있습니다.')
-                        else:
-                            raise RuntimeError('PikPak 원본 파일 종류 확인 불가')
+                # 전송과 같은 트리 귀속 기준을 사용하며 명시적인 타 작업 ID는 거부한다.
+                root, _ = self._direct_url_tree(item, row)
+                if str(root.get('id') or '') != str(file_id) or root.get('kind') != kind:
+                    raise RuntimeError('PikPak 삭제 대상과 완료 결과 객체 ID/종류 불일치')
             relative = source[len(self.remote_name) + 1:]
             source_parent, _, name = relative.rpartition('/')
             if self._rclone_child(self._rclone_entries(source_parent), file_id, kind) != name:
@@ -1011,20 +1187,26 @@ class PikPakEngine(BaseDownloadEngine):
         except Exception as exc:
             return False, DownloadUtil.log_engine_error(self, '완료 원본 정리 보류', exc)
 
-    def delete_task(self, task_id, delete_files=False):
+    def delete_task(self, task_id, delete_files=False, item=None):
+        if delete_files:
+            return False
         try:
-            self._request('DELETE', '/drive/v1/tasks', params={'task_ids': str(task_id), 'delete_files': 'true' if delete_files else 'false'})
+            if item is not None and not DownloadUtil.match_download_source(self, item, {'task_id': task_id}):
+                raise RuntimeError('PikPak 이력 삭제 대상과 저장 작업 ID 불일치')
+            self._request('DELETE', '/drive/v1/tasks', params={'task_ids': str(task_id), 'delete_files': 'false'})
             return True
         except RuntimeError as exc:
+            DownloadUtil.log_engine_error(self, f'DELETE task_id={task_id}', exc)
             FeederUtil.engine_auth_error(self, DownloadUtil.engine_error_detail(self, exc), 'delete_task')
             return False
 
 
 class CloudDrive2Engine(BaseDownloadEngine):
+    DIRECT_URL_SUPPORTED = True
     REGISTRATION_HASH_LOOKUP = True
     """CloudDrive2 (CD2 gRPC 연동) 공식 내장 다운로더 엔진"""
     ENGINE_ID = "cd2"
-    ENGINE_NAME = "CloudDrive2 (CD2)"
+    ENGINE_NAME = "115 클라우드 (CD2 연동)"
     OUTPUT_TYPE = "cloud_storage"
     SUPPORTED_PROTOCOLS = ["magnet", "ed2k"]
 
@@ -1032,10 +1214,9 @@ class CloudDrive2Engine(BaseDownloadEngine):
         {"name": "cd2_addr", "label": "CD2 주소", "type": "text", "default": "127.0.0.1", "required": True},
         {"name": "cd2_port", "label": "CD2 포트 (gRPC)", "type": "number", "default": 19798},
         {"name": "cd2_token", "label": "CD2 인증 토큰", "type": "password", "placeholder": "CloudDrive2 JWT 토큰"},
-        {"name": "cd2_direct_worker", "label": "원격 워커에 직접 URL 전송", "type": "checkbox", "default": False, "desc": "원격 워커 목적지에서만 CD2 마운트 대신 파일별 직접 다운로드 URL을 사용합니다."},
-        {"name": "cd2_mount_path", "label": "CD2 로컬 마운트 경로", "type": "text", "placeholder": "예: /mnt/cd2", "desc": "로컬 시스템에 CD2가 마운트된 FUSE 루트 디렉터리 (예: /mnt/cd2)"},
-        {"name": "cd2_virtual_path", "label": "마그넷 저장 가상 경로", "type": "text", "default": "", "placeholder": "예: cloud/offline-downloads", "desc": "CD2 내부에서 오프라인 다운로드가 저장될 클라우드 상대 경로. 로컬 실물 탐색 시 [마운트 경로] + [가상 경로]가 자동 결합됩니다."},
-        {"name": "use_local_staging", "label": "로컬 스테이징 기본 사용", "type": "checkbox", "default": False, "desc": "CD2 마운트는 기본적으로 직접 전송합니다. 다운로드 프로필에서 명시하면 프로필 설정이 우선합니다."},
+        {"name": "remote_name", "label": "Rclone 리모트명", "type": "text", "default": "cd2", "placeholder": "cd2", "desc": "FF와 원격 워커의 rclone.conf에 같은 이름의 WebDAV 리모트를 설정하세요. WebDAV 루트는 CD2 가상 경로의 /와 같아야 합니다."},
+        {"name": "cd2_virtual_path", "label": "115 클라우드 저장 가상 경로", "type": "text", "default": "", "placeholder": "예: cloud/offline-downloads", "desc": "CD2 API에서 오프라인 다운로드를 등록하고 완료 원본을 확인할 가상 경로입니다."},
+        {"name": "use_local_staging", "label": "로컬 스테이징 기본 사용", "type": "checkbox", "default": False, "desc": "켜면 WebDAV 리모트에서 로컬 임시 디스크로 먼저 받습니다. 프로필 설정이 우선합니다."},
         {"name": "cd2_max_pages", "label": "작업 목록 최대 탐색 페이지 수", "type": "number", "default": 1, "desc": "오프라인 작업 목록 조회 시 최대 탐색할 페이지 수 (기본값: 1페이지)"},
         {"name": "cd2_cleanup_manual_completed", "label": "수동 등록 완료 히스토리 자동 정리", "type": "checkbox", "default": False, "desc": "CD2에서 직접 추가한 작업 중 다운로드가 완료된 기록을 Feeder의 정기 상태 확인 시 정리합니다. 진행 중·실패 작업과 실제 115 파일은 삭제하지 않습니다. CD2 작업 목록 조회 페이지 설정 범위에서만 적용됩니다."},
         {"name": "cd2_timeout", "label": "gRPC 타임아웃 (초)", "type": "number", "default": 30, "desc": "gRPC 요청 제한 시간(초) (기본값: 30초)"},
@@ -1049,7 +1230,7 @@ class CloudDrive2Engine(BaseDownloadEngine):
         self.token = self.config.get('cd2_token', '').strip()
         raw_vpath = str(self.config.get('cd2_virtual_path') or '').strip()
         self.vpath = ("/" + raw_vpath.strip('/')) if raw_vpath else ""
-        self.mount_path = str(self.config.get('cd2_mount_path') or '').strip().rstrip('/\\')
+        self.remote_name = str(self.config.get('remote_name') or '').strip() or 'cd2'
 
         try:
             self.max_pages = int(self.config.get('cd2_max_pages') or 1)
@@ -1060,22 +1241,12 @@ class CloudDrive2Engine(BaseDownloadEngine):
         except Exception:
             self.grpc_timeout = 30
 
-    def get_local_mount_path(self) -> str:
-        """로컬 파일시스템에서 마그넷 다운로드 폴더의 실제 절대 경로 반환 (자동 결합)"""
-        if not self.mount_path:
-            return ''
-        if not self.vpath:
-            return self.mount_path
-        rel_vpath = self.vpath.strip('/')
-        if self.mount_path.replace('\\', '/').endswith(rel_vpath):
-            return self.mount_path
-        return os.path.join(self.mount_path, rel_vpath)
-
     def direct_worker_enabled(self, destination_type):
-        return destination_type == 'remote_worker' and str(self.config.get('cd2_direct_worker', False)).lower() in ('true', '1', 'on')
+        return destination_type == 'remote_worker' and str(self.config.get(
+            'direct_url_transfer', self.config.get('cd2_direct_worker', False))).lower() in ('true', '1', 'on')
 
-    def direct_source(self, filename, upload_sub=''):
-        """완료 항목의 실제 CD2 경로만 확인하고 URL은 아직 발급하지 않는다."""
+    def completed_file(self, filename, upload_sub=''):
+        """CD2 완료 파일 또는 폴더의 경로와 종류를 한 번 조회한다."""
         stub, metadata = self._get_grpc_stub()
         if not stub:
             raise RuntimeError('CD2 gRPC 모듈이 준비되지 않았습니다.')
@@ -1084,10 +1255,45 @@ class CloudDrive2Engine(BaseDownloadEngine):
                                    metadata=metadata, timeout=self.grpc_timeout)
         if not entry.fullPathName:
             raise RuntimeError('CD2 완료 항목의 실제 경로를 확인하지 못했습니다.')
-        return 'cd2:' + entry.fullPathName
+        return entry
 
-    def direct_files(self, source):
-        """새 워커 제출 직전에 파일별 URL·헤더를 발급한다. 반환값은 DB에 저장하지 않는다."""
+    def direct_source(self, filename, upload_sub=''):
+        return 'cd2:' + self.completed_file(filename, upload_sub).fullPathName
+
+    def webdav_source(self, logical):
+        """gRPC 루트에서 확인한 상대 경로를 그대로 WebDAV에 전달한다."""
+        from .worker.rclone_logging import remote_path
+        if not logical.startswith('cd2:/') or self.remote_name.startswith('-'):
+            raise ValueError('CD2 완료 경로 또는 WebDAV 리모트명을 확인해주세요.')
+        source = f'{self.remote_name}:{logical[len("cd2:/"):]}'
+        remote_path(source)
+        return source
+
+    def webdav_config_error(self, conf):
+        """호스트가 사용할 설정에서 WebDAV 리모트 유형만 확인한다."""
+        parser = configparser.RawConfigParser(interpolation=None)
+        try:
+            if not conf:
+                result = subprocess.run(['rclone', 'config', 'file'], capture_output=True,
+                                        text=True, timeout=5, check=True)
+                conf = result.stdout.strip().splitlines()[-1]
+            with open(conf, encoding='utf-8') as stream:
+                parser.read_file(stream)
+        except (OSError, UnicodeError, IndexError, configparser.Error, subprocess.SubprocessError):
+            return 'CD2 원본의 Rclone 설정 파일을 읽을 수 없습니다.'
+        if parser.get(self.remote_name, 'type', fallback='') != 'webdav':
+            return f'Rclone 설정에서 CD2 원본 리모트 {self.remote_name}의 WebDAV 유형을 확인해주세요.'
+        return ''
+
+    def direct_url_files(self, item, relative_paths=None):
+        source = item.local_path or ''
+        if not source.startswith('cd2:/'):
+            source = self.direct_source(item.source_file_name or item.file_name,
+                                        FeederUtil.get_download_source_subpath(item))
+        return self.direct_files(source, relative_paths)
+
+    def direct_files(self, source, relative_paths=None):
+        """115open 메타데이터를 선별한 뒤 전송에 필요한 URL만 발급한다."""
         stub, metadata = self._get_grpc_stub()
         if not stub or not source.startswith('cd2:/'):
             raise RuntimeError('CD2 직접 전송 소스 경로를 확인해주세요.')
@@ -1095,6 +1301,15 @@ class CloudDrive2Engine(BaseDownloadEngine):
                                   metadata=metadata, timeout=self.grpc_timeout)
         if not root.fullPathName:
             raise RuntimeError('CD2 직접 전송 파일 메타데이터가 없습니다.')
+        cloud = root
+        path = root.fullPathName
+        while not cloud.CloudAPI.name and path.rpartition('/')[0]:
+            path = path.rpartition('/')[0]
+            cloud = stub.FindFileByPath(CloudDrive_pb2.FindFileByPathRequest(path=path),
+                                       metadata=metadata, timeout=self.grpc_timeout)
+        provider = re.sub(r'[ _-]', '', cloud.CloudAPI.name).lower()
+        if provider not in ('115open', 'open115'):
+            raise RuntimeError('CD2 HTTP(S) 직접 URL 전송은 115open 클라우드만 지원합니다.')
         pending = [(root, '')]
         files = []
         while pending:
@@ -1106,19 +1321,22 @@ class CloudDrive2Engine(BaseDownloadEngine):
                     for child in page.subFiles:
                         pending.append((child, '/'.join(p for p in (relative, child.name) if p)))
                 continue
+            files.append({'relative_path': relative or entry.name, 'file_path': entry.fullPathName,
+                          'size': entry.size})
+        selected = DownloadUtil.select_direct_files(files, relative_paths)
+        result = []
+        for entry in selected:
             info = stub.GetDownloadUrlPath(CloudDrive_pb2.GetDownloadUrlPathRequest(
-                path=entry.fullPathName, get_direct_url=True), metadata=metadata, timeout=self.grpc_timeout)
+                path=entry['file_path'], preview=False, lazy_read=False, get_direct_url=True),
+                metadata=metadata, timeout=self.grpc_timeout)
             # 프록시 경로의 워커 접근성은 확인할 수 없으므로 directUrl만 사용한다.
-            if not info.directUrl or urlsplit(info.directUrl).scheme != 'https':
-                raise RuntimeError('CD2 HTTPS 직접 다운로드 URL이 없습니다. 프록시 경로의 워커 접근성을 확인할 수 없습니다.')
+            if not info.directUrl or urlsplit(info.directUrl).scheme not in ('http', 'https'):
+                raise RuntimeError('CD2 HTTP(S) 직접 다운로드 URL이 없습니다.')
             headers = dict(info.additionalHeaders)
             if info.userAgent:
                 headers['User-Agent'] = info.userAgent
-            files.append({'relative_path': relative or entry.name, 'file_path': entry.fullPathName,
-                          'size': entry.size, 'url': info.directUrl, 'headers': headers})
-        if not files:
-            raise RuntimeError('CD2 직접 전송할 파일이 없습니다.')
-        return files
+            result.append(dict(entry, url=info.directUrl, headers=headers, expires_in=info.expiresIn))
+        return result
 
     def _get_grpc_stub(self):
         """gRPC 채널 재사용 및 스텁 생성 (소켓 낭비 방지)"""
@@ -1220,8 +1438,8 @@ class CloudDrive2Engine(BaseDownloadEngine):
                 return True, link[:40], ""
             return False, "", DownloadUtil.registration_exception(self, e, submitted=submitted)
 
-    def get_status(self, task_ids: list[str] = None) -> tuple[list[dict], str]:
-        """CD2 gRPC 오프라인 작업 목록 조회 및 로컬 마운트 경로 매핑"""
+    def get_status(self, task_ids: list[str] = None, resolve_paths=True) -> tuple[list[dict], str]:
+        """CD2 gRPC 오프라인 작업 목록 조회"""
         self.status_list_complete = False
         stub, metadata = self._get_grpc_stub()
         if not stub:
@@ -1296,6 +1514,8 @@ class CloudDrive2Engine(BaseDownloadEngine):
                             'hash': infohash,
                             'status': std_status,
                             'statusCode': status_code,
+                            'raw_status': str(t),
+                            **({'error_message': t.errorMessage} if hasattr(t, 'errorMessage') else {}),
                             'cd2_infohash': cd2_infohash,
                             'filename': fname,
                             'file_size': fsize,
@@ -1318,6 +1538,77 @@ class CloudDrive2Engine(BaseDownloadEngine):
 
         except Exception as e:
             return [], DownloadUtil.log_engine_error(self, 'GetOfflineFiles', f'{type(e).__name__}: {e}')
+
+    def iter_full_history(self, page_limit=10000, time_limit=1800):
+        """일회성 읽기 전용 순회. 정기 max_pages/status_list_complete는 변경하지 않는다.
+
+        OfflineFile은 대상 경로 대신 parentId를 제공한다. 경로 검증은 별도로 수행한다.
+        예외 시 지금까지의 목록은 부분 목록이며 삭제 근거로 사용할 수 없다.
+        """
+        stub, metadata = self._get_grpc_stub()
+        if not stub:
+            raise RuntimeError('CD2 gRPC 모듈 미로드')
+        started = time.monotonic()
+        expected_pages = expected_total = None
+        seen_pages = set()
+        count = 0
+        for page in range(1, page_limit + 1):
+            FeederUtil.cooperate()
+            if time.monotonic() - started > time_limit:
+                raise RuntimeError('전체 조회 시간 상한 도달 · 부분 조회')
+            res = stub.ListAllOfflineFiles(CloudDrive_pb2.OfflineFileListAllRequest(
+                path=self.vpath, page=page), metadata=metadata, timeout=self.grpc_timeout)
+            pages = int(res.pageCount)
+            total = int(getattr(res, 'totalCount', 0))
+            if pages < 0 or pages > page_limit or int(getattr(res, 'pageNo', 0)) not in (0, page):
+                raise RuntimeError('비정상 페이지 응답 · 부분 조회')
+            if expected_pages is None:
+                expected_pages, expected_total = pages, total
+            if (pages, total) != (expected_pages, expected_total):
+                raise RuntimeError('조회 중 페이지/총량 변경 · 부분 조회')
+            rows = []
+            for t in res.offlineFiles:
+                raw = str(t.infoHash or '').strip().lower()
+                fallback = str(FeederUtil.extract_info_hash(getattr(t, 'url', '')) or '').lower()
+                valid = lambda value: bool(re.fullmatch(r'(?:[0-9a-f]{32}|[0-9a-f]{40})', value))
+                content = raw if valid(raw) else (fallback if not raw and valid(fallback) else '')
+                rows.append({'task_id': content, 'hash': content, 'cd2_infohash': raw if valid(raw) else '',
+                    'statusCode': int(t.status), 'status': 'completed' if int(t.status) == 2 else 'other',
+                    'filename': str(t.name or ''), 'file_size': int(t.size or 0),
+                    'parent_id': str(getattr(t, 'parentId', '') or ''),
+                    'file_id': str(getattr(t, 'fileId', '') or ''), 'source_path': ''})
+            if not rows:
+                if pages > 0 and page <= pages:
+                    # A genuinely empty account may report pageCount=1, totalCount=0.
+                    if not (page == 1 and pages == 1 and total == 0):
+                        raise RuntimeError('마지막 페이지 전 빈 응답 · 부분 조회')
+                if total and total != count:
+                    raise RuntimeError('전체 건수 불일치 · 부분 조회')
+                yield page, pages, rows
+                return
+            fingerprint = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+            if fingerprint in seen_pages:
+                raise RuntimeError('동일 페이지 반복 · 부분 조회')
+            seen_pages.add(fingerprint)
+            count += len(rows)
+            yield page, pages, rows
+            if pages and page == pages:
+                if total and total != count:
+                    raise RuntimeError('전체 건수 불일치 · 부분 조회')
+                return
+        raise RuntimeError('페이지 상한 도달 · 부분 조회')
+
+    def history_parent_matches(self, parent_id, virtual_folder):
+        """실제 protobuf의 폴더 id와 OfflineFile.parentId를 대조한다."""
+        if not parent_id:
+            return False
+        stub, metadata = self._get_grpc_stub()
+        if not stub:
+            return False
+        entry = stub.FindFileByPath(CloudDrive_pb2.FindFileByPathRequest(path=virtual_folder),
+                                   metadata=metadata, timeout=self.grpc_timeout)
+        return bool(entry.isDirectory and str(entry.id) == parent_id and
+                    entry.fullPathName.rstrip('/') == virtual_folder.rstrip('/'))
 
     def delete_task(self, task_id: str, delete_files=False) -> bool:
         """CD2 오프라인 다운로드 히스토리에서 해당 작업 삭제"""
@@ -1390,8 +1681,11 @@ class CloudDrive2Engine(BaseDownloadEngine):
         try:
             req = req_cls(**kwargs)
             method = getattr(stub, method_name)
-            method(req, metadata=metadata, timeout=15)
-            logger.info(f"[CloudDrive2Engine] CD2 오프라인 히스토리 레코드 삭제 완료: {len(task_ids)}건")
+            result = method(req, metadata=metadata, timeout=15)
+            if hasattr(result, 'success') and not result.success:
+                logger.warning(f"[CloudDrive2Engine] CD2 히스토리 삭제 요청 거부: {len(task_ids)}건")
+                return False
+            logger.info(f"[CloudDrive2Engine] CD2 히스토리 삭제 요청 수락: {len(task_ids)}건")
             return True
         except Exception as ex:
             logger.warning(f"[CloudDrive2Engine] CD2 오프라인 히스토리 삭제 실패 ({len(task_ids)}건): {ex}")
@@ -1428,7 +1722,14 @@ class LocalTransporter(BaseTransporter):
     ]
 
     def transport(self, item, source_path: str, dest_config: dict) -> tuple[bool, str, str]:
+        if not DownloadUtil.ensure_pikpak_source(item):
+            return False, 'downloaded', item.error_message
         target_folder = (dest_config.get('complete_path') or dest_config.get('target_folder') or '').strip()
+        if not target_folder and source_path and not os.path.isabs(source_path) and ':' in source_path:
+            config = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
+            if config.get('engine_type') == 'cd2':
+                item.local_path = source_path
+                return True, 'completed', '115 클라우드 원본 보존 완료'
         folder_name = getattr(item, 'output_folder_name', None) or item.file_name or os.path.basename(source_path or '')
         if source_path and os.path.isfile(source_path) and getattr(item, 'output_folder_name', None):
             folder_name += os.path.splitext(os.path.basename(source_path))[1]
@@ -1479,6 +1780,60 @@ class LocalTransporter(BaseTransporter):
         return True, "completed", f"로컬 보존 완료 ({final_path})"
 
 
+class RcloneMoveTransporter(BaseTransporter):
+    TRANSPORTER_ID = "rclone_move"
+    TRANSPORTER_NAME = "Rclone 경로 이동"
+    FORCE_REMOTE_SOURCE = True
+
+    CONFIG_SCHEMA = [
+        {"name": "complete_path", "label": "최종 이동 경로", "type": "text", "required": True,
+         "placeholder": "예: cd2:115open/uploads", "desc": "Rclone 리모트명이 포함된 폴더 경로를 입력합니다."}
+    ]
+
+    def transport(self, item, source_path: str, dest_config: dict) -> tuple[bool, str, str]:
+        from .worker.rclone_logging import remote_path
+
+        target_parent = dest_config.get('complete_path')
+        try:
+            remote_path(target_parent)
+        except ValueError as exc:
+            return False, 'failed', str(exc)
+
+        rclone_conf = (P.ModelSetting.get('download_rclone_conf_path') or
+                       FeederUtil.load_yaml().get('rclone', {}).get('conf_path', ''))
+        engine = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
+        if engine.get('engine_type') == 'cd2':
+            error = DownloadUtil.prepare_cd2_source(item, host_conf=rclone_conf)
+            if error:
+                return False, 'failed', error
+            source_path = item.local_path
+        try:
+            remote_path(source_path)
+        except ValueError:
+            return False, 'failed', 'Rclone 경로 이동에 사용할 원격 원본 경로를 확인해주세요.'
+
+        source_name = source_path.split(':', 1)[1].rstrip('/').rsplit('/', 1)[-1]
+        output_name = DownloadUtil.reserve_output_folder(item, source_name, commit=False)
+        is_directory = DownloadUtil.saved_source(item).get('cd2_is_directory')
+        single_file = not is_directory if is_directory is not None else DownloadUtil.is_single_file(source_name)
+        if single_file:
+            output_name += os.path.splitext(source_name)[1]
+        target_path = f"{target_parent.rstrip('/')}/{output_name}"
+
+        cmd = ['rclone', 'moveto']
+        if rclone_conf:
+            cmd.extend(['--config', rclone_conf])
+        cmd.extend(FeederUtil.get_rclone_transfer_options())
+        cmd.extend(UploadUtil.rclone_stats_options())
+        cmd.extend(['--', source_path, target_path])
+        success, output = UploadUtil.run_rclone(cmd, self.TRANSPORTER_NAME, item_id=item.id, file_size=item.file_size)
+        if not success:
+            return False, 'failed', output
+
+        item.local_path = target_path
+        return True, 'completed', f'Rclone 경로 이동 완료 ({target_path})'
+
+
 class RcloneSimpleTransporter(BaseTransporter):
     TRANSPORTER_ID = "rclone_simple"
     TRANSPORTER_NAME = "일반 Rclone 리모트 단순 업로드"
@@ -1493,10 +1848,23 @@ class RcloneSimpleTransporter(BaseTransporter):
     ]
 
     def transport(self, item, source_path: str, dest_config: dict) -> tuple[bool, str, str]:
+        if not DownloadUtil.ensure_pikpak_source(item):
+            return False, 'downloaded', item.error_message
+        engine_type = (FeederUtil.get_downloader_by_name(item.current_engine_name) or {}).get('engine_type')
+        rclone_cfg = FeederUtil.load_yaml().get('rclone', {})
+        rclone_conf = P.ModelSetting.get('download_rclone_conf_path') or rclone_cfg.get('conf_path', '')
+        if engine_type == 'cd2':
+            error = DownloadUtil.prepare_cd2_source(item, host_conf=rclone_conf)
+            if error:
+                logger.warning('[RcloneTransporter] 작업 #%s: %s', item.id, error)
+                return False, 'downloaded', error
+        if engine_type in ('pikpak', 'cd2'):
+            source_path = item.local_path or source_path
         from .util_upload import UploadUtil
-        if not UploadUtil.resolve_ad_source(item):
+        direct_engine = DownloadUtil.direct_url_engine(item)
+        if not direct_engine and not UploadUtil.resolve_ad_source(item):
             return False, 'downloaded', 'AllDebrid 원본 경로 확인 대기'
-        if (FeederUtil.get_downloader_by_name(item.current_engine_name) or {}).get('engine_type') == 'alldebrid':
+        if engine_type == 'alldebrid':
             source_path = item.local_path
         upload_path = dest_config.get('upload_path')
         complete_path = dest_config.get('complete_path')
@@ -1506,12 +1874,11 @@ class RcloneSimpleTransporter(BaseTransporter):
         if upload_path == complete_path or upload_path.startswith(complete_path + '/') or complete_path.startswith(upload_path + '/'):
             return False, 'failed', '임시 업로드 경로와 최종 이동 경로가 겹치지 않도록 설정해주세요.'
 
-        is_remote_source = bool(source_path and not os.path.exists(source_path) and (':' in source_path or source_path.startswith(('http://', 'https://'))))
-        if not source_path or (not is_remote_source and not os.path.exists(source_path)):
+        is_remote_source = bool(direct_engine or (source_path and ':' in source_path and
+            (not os.path.isabs(source_path) if engine_type == 'cd2' else not os.path.exists(source_path))))
+        if not direct_engine and (not source_path or (not is_remote_source and not os.path.exists(source_path))):
             return False, "failed", f"업로드 대상 소스 파일 없음: {source_path}"
 
-        rclone_conf = P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path', '')
-        rclone_cfg = FeederUtil.load_yaml().get('rclone', {})
         remote_name = (
             dest_config.get('remote_name')
             or P.ModelSetting.get('download_rclone_upload_remote_name')
@@ -1524,7 +1891,12 @@ class RcloneSimpleTransporter(BaseTransporter):
             return False, "failed", "일반 업로드 Rclone 리모트명이 설정되지 않았습니다."
         raw_name = item.file_name or os.path.basename(source_path)
         base_name, ext = os.path.splitext(raw_name)
-        folder_name = getattr(item, 'output_folder_name', None) or (base_name if DownloadUtil.is_single_file(raw_name, source_path) else raw_name)
+        folder_name = getattr(item, 'output_folder_name', None)
+        if not folder_name:
+            is_directory = DownloadUtil.saved_source(item).get('cd2_is_directory')
+            single_file = (not is_directory if is_directory is not None else
+                           DownloadUtil.is_single_file(raw_name, '' if engine_type == 'cd2' and is_remote_source else source_path))
+            folder_name = base_name if single_file else raw_name
         temp_full = f"{remote_name}:{upload_path}/{folder_name}"
         final_full = f"{remote_name}:{complete_path}/{folder_name}"
         cmd = ["rclone", "copy", source_path, temp_full]
@@ -1542,17 +1914,32 @@ class RcloneSimpleTransporter(BaseTransporter):
             from .model_download import ModelDownload
             cmd.extend(UploadUtil.rclone_stats_options())
             target = db.session.get(ModelDownload, item_id)
+            if UploadUtil.transfer_stopped(item_id):
+                return False, 'failed', '사용자 전송 중단'
             if not target or DownloadBlock.stopped(item_id):
                 return False, 'blocked', '차단 또는 취소된 작업입니다.'
             target.upload_state = dict(target.upload_state or {}, incoming=temp_full,
                 dest_parent=f'{remote_name}:{complete_path}', folder_name=folder_name,
                 rclone_conf=rclone_conf, impersonate_arg=[],
                 engine_name=engine_name, engine_task_id=engine_task_id)
+            if engine_type == 'cd2':
+                target.local_path = source_path
+                receipt = DownloadUtil.saved_source(item)
+                if receipt:
+                    target.upload_state = dict(target.upload_state, download_source=receipt)
             db.session.commit()
             db.session.remove()
-            success, output = UploadUtil.run_rclone(cmd, f'업로드 {folder_name}',
-                item_id=item_id, execution_timeout=3600)
-            if not success and is_remote_source:
+            if direct_engine:
+                success, output, transfer = DownloadUtil.copy_direct_urls(db.session.get(ModelDownload, item_id), temp_full,
+                    (['--config', rclone_conf] if rclone_conf else []) +
+                    FeederUtil.get_rclone_transfer_options() + UploadUtil.rclone_stats_options(),
+                    f'업로드 {folder_name}', execution_timeout=3600)
+            else:
+                success, output = UploadUtil.run_rclone(cmd, f'업로드 {folder_name}',
+                    item_id=item_id, execution_timeout=3600)
+            if UploadUtil.transfer_stopped(item_id):
+                return False, 'failed', '사용자 전송 중단'
+            if not success and is_remote_source and (not direct_engine or transfer.fallback_quota is not None):
                 failed = db.session.get(ModelDownload, item_id)
                 auth = UploadUtil.source_auth_error(failed, output, source_operation=True) if failed else None
                 if auth:
@@ -1567,9 +1954,11 @@ class RcloneSimpleTransporter(BaseTransporter):
                 if not moved:
                     err = output.strip() or "최종 완료 경로 이동 실패"
                     logger.error(f"[RcloneTransporter] 최종 이동 오류: {err}")
-                    return False, "failed", f"Rclone 최종 이동 실패: {err[:120]}"
+                    return False, "failed", f"Rclone 최종 이동 실패: {err}"
 
                 logger.info(f"[RcloneTransporter] 최종 이동 완료: {final_full}")
+                if UploadUtil.transfer_stopped(item_id):
+                    return False, 'failed', '사용자 전송 중단'
                 if DownloadBlock.stopped(item_id):
                     return False, 'blocked', '차단 또는 취소된 작업입니다.'
                 downloader_cfg = FeederUtil.get_downloader_by_name(engine_name)
@@ -1579,9 +1968,10 @@ class RcloneSimpleTransporter(BaseTransporter):
                         if engine and getattr(engine, 'ENGINE_ID', '') == 'pikpak':
                             target = db.session.get(ModelDownload, item_id)
                             cleaned, warning = engine.delete_completed_source(engine_task_id,
-                                FeederUtil.get_download_source_subpath(target), source_path if is_remote_source else None)
+                                FeederUtil.get_download_source_subpath(target), source_path if is_remote_source and not direct_engine else None,
+                                item=target, transfer_completed=True)
                             if cleaned:
-                                engine.delete_task(engine_task_id)
+                                engine.delete_task(engine_task_id, item=target)
                             else:
                                 logger.warning('[PikPak] 작업 #%s 최종 이동 성공 · 원본 정리 보류: %s', item_id, warning)
                         elif engine and is_remote_source:
@@ -1598,7 +1988,7 @@ class RcloneSimpleTransporter(BaseTransporter):
             else:
                 err = output.strip() or "알 수 없는 Rclone 오류"
                 logger.error(f"[RcloneTransporter] Rclone 오류: {err}")
-                return False, "failed", f"Rclone 실패: {err[:120]}"
+                return False, "failed", f"Rclone 실패: {err}"
         except Exception as ex:
             logger.error(f"[RcloneTransporter] Rclone 실행 예외: {ex}")
             return False, "failed", f"Rclone 실행 예외: {str(ex)}"
@@ -1667,6 +2057,223 @@ class RemoteWorkerTransporter(BaseTransporter):
 
 
 class DownloadUtil:
+    @classmethod
+    def direct_url_enabled(cls, engine, item=None):
+        if not engine or not getattr(engine, 'DIRECT_URL_SUPPORTED', False):
+            return False
+        selected = engine.config.get('direct_url_transfer')
+        if selected is None:
+            selected = (getattr(engine, 'ENGINE_ID', '') == 'cd2' and
+                        engine.config.get('cd2_direct_worker', False))
+            if item is not None and getattr(item, 'destination_type', '') != 'remote_worker':
+                profile = FeederUtil.get_item_profile(item) or {}
+                if FeederUtil.get_profile_destination(profile, item.current_engine_name, item).get('type') != 'remote_worker':
+                    return False
+        if str(selected).lower() not in ('true', 'on', '1'):
+            return False
+        if item is None:
+            return True
+        profile = FeederUtil.get_item_profile(item)
+        destination = FeederUtil.get_profile_destination(profile, item.current_engine_name, item)
+        if destination.get('type') not in ('gdrive_rotation', 'rclone_simple', 'remote_worker'):
+            return False
+        options = FeederUtil.get_upload_options(profile, item.current_engine_name, item)
+        return not options['use_local_staging']
+
+    @classmethod
+    def direct_url_engine(cls, item):
+        config = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
+        if (config.get('engine_type') == 'cd2' and item.local_path and
+                item.local_path == (item.upload_state or {}).get('staging_local_path')):
+            return None
+        selected = config.get('direct_url_transfer',
+            config.get('cd2_direct_worker', False) if config.get('engine_type') == 'cd2' else False)
+        if str(selected).lower() not in ('true', 'on', '1'):
+            return None
+        engine = cls.create_engine(config)
+        return engine if cls.direct_url_enabled(engine, item) else None
+
+    @classmethod
+    def engine_status(cls, engine, *args, **kwargs):
+        if cls.direct_url_enabled(engine):
+            kwargs['resolve_paths'] = False
+        return engine.get_status(*args, **kwargs)
+
+    @staticmethod
+    def select_direct_files(files, relative_paths=None):
+        from .worker.rclone_logging import select_files
+        options = FeederUtil.get_rclone_exclude_options()
+        patterns = [options[i+1] for i, arg in enumerate(options) if arg == '--exclude']
+        return select_files(files, patterns, relative_paths)
+
+    @classmethod
+    def direct_url_files(cls, engine, item, relative_paths=None):
+        from .worker.rclone_logging import validate_files
+        if not cls.direct_url_enabled(engine, item):
+            raise RuntimeError('HTTP(S) 직접 URL 전송 설정이 꺼져 있습니다.')
+        return validate_files(cls.select_direct_files(engine.direct_url_files(item, relative_paths), relative_paths))
+
+    @staticmethod
+    def direct_url_fallback_enabled(engine):
+        return bool(engine and getattr(engine, 'DIRECT_URL_SUPPORTED', False) and
+            str(engine.config.get('direct_url_rclone_fallback')).strip().lower() not in ('false', '0', 'off', 'no'))
+
+    @classmethod
+    def record_cd2_source(cls, item, engine, filename, subpath):
+        """현재 작업의 완료 원본과 파일 종류를 인계 기록에 저장한다."""
+        if not filename or not item.engine_task_id:
+            raise ValueError('CD2 완료 작업 ID와 원본 파일명을 확인해주세요.')
+        entry = engine.completed_file(filename, subpath)
+        expected = '/' + '/'.join(part.strip('/') for part in (engine.vpath, subpath, filename) if part)
+        if entry.fullPathName.rstrip('/') != expected:
+            raise ValueError('CD2에서 확인한 완료 경로가 등록 경로와 일치하지 않습니다.')
+        logical = 'cd2:' + entry.fullPathName
+        item.upload_state = dict(item.upload_state or {}, download_source={
+            'engine_name': item.current_engine_name, 'task_id': str(item.engine_task_id),
+            'upload_path': subpath, 'cd2_path': logical, 'cd2_is_directory': bool(entry.isDirectory)})
+        return logical
+
+    @classmethod
+    def prepare_cd2_source(cls, item, host_conf=None, staging=False):
+        """미시작 CD2 원본을 실제 전송 방식에 맞추고 이미 받은 로컬 스테이징은 보존한다."""
+        config = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
+        if config.get('engine_type') != 'cd2':
+            return ''
+        source = item.local_path or ''
+        if source and source == (item.upload_state or {}).get('staging_local_path') and os.path.isabs(source):
+            return ''
+        engine = cls.create_engine(config)
+        if not engine:
+            return 'CD2 엔진 설정을 확인해주세요.'
+        try:
+            receipt = cls.saved_source(item)
+            owned = (receipt.get('engine_name') == item.current_engine_name and
+                     str(receipt.get('task_id')) == str(item.engine_task_id))
+            logical = receipt.get('cd2_path') if owned else None
+            if not logical:
+                if source.startswith('cd2:/') and (not staging or not owned):
+                    logical = source
+                elif owned and isinstance(receipt.get('upload_path'), str):
+                    logical = cls.record_cd2_source(item, engine, item.source_file_name or item.file_name,
+                                                    receipt['upload_path'])
+                elif source.startswith(engine.remote_name + ':'):
+                    # 전송 복구로 체크포인트가 정리된 경우에도 인계된 WebDAV 경로는 그대로 사용한다.
+                    logical = 'cd2:/' + source.split(':', 1)[1]
+                    engine.webdav_source(logical)
+                else:
+                    return 'CD2 등록 당시 원본 경로 확인 대기: 기존 다운로드 작업과 등록 경로를 확인해주세요.'
+            direct = not staging and cls.direct_url_enabled(engine, item)
+            if not direct:
+                source = engine.webdav_source(logical)
+                if host_conf is not None:
+                    error = engine.webdav_config_error(host_conf)
+                    if error:
+                        return error
+            item.local_path = logical if direct else source
+        except Exception as exc:
+            cls.log_engine_error(engine, f'CD2 원본 경로 확인 · 작업 #{item.id}', exc)
+            return 'CD2 완료 원본 경로 확인 대기: 등록한 가상 경로와 Rclone 리모트명을 확인해주세요.'
+        return ''
+
+    @classmethod
+    def direct_url_fallback_source(cls, engine, item):
+        from .worker.rclone_logging import remote_path
+        try:
+            if engine.ENGINE_ID == 'alldebrid':
+                if not item.engine_task_id or not item.infohash:
+                    return None
+                source = engine.resolved_source(item.engine_task_id, item.infohash)
+            elif engine.ENGINE_ID == 'pikpak':
+                task_id = cls.pikpak_task_id(engine, item)
+                saved = cls.saved_source(item)
+                if (not task_id or not saved.get('source_file_id') or str(saved.get('task_id')) != task_id or
+                        str(saved.get('engine_name') or '').casefold() != engine.name.casefold()):
+                    return None
+                rows, error = engine.get_status([task_id], resolve_paths=False)
+                rows = [row for row in rows if str(row.get('task_id')) == task_id]
+                if error or len(rows) != 1 or str(rows[0].get('source_file_id')) != str(saved['source_file_id']):
+                    return None
+                _, source = engine.verified_completed_source(rows[0], item)
+            elif engine.ENGINE_ID == 'cd2':
+                source = engine.webdav_source(item.local_path or '')
+            else:
+                return None
+            name, _ = remote_path(source)
+            return source if name == engine.remote_name else None
+        except Exception as exc:
+            logger.debug('[HTTP 전송 폴백] 작업 #%s: 원본 확인 예외 (%s)', item.id, type(exc).__name__)
+            return None
+
+    @staticmethod
+    def report_direct_url_fallback(item_id, stage):
+        from .util_download_activity import DownloadActivity
+        from .worker.rclone_logging import HTTP_FALLBACK_MESSAGES
+        message = f'작업 #{item_id}: {HTTP_FALLBACK_MESSAGES[stage]}'
+        level = 'warning' if stage in ('failed', 'skipped') else 'info'
+        getattr(logger, level)('[HTTP 전송 폴백] %s', message)
+        DownloadActivity.record('HTTP 전송 폴백', message, level)
+
+    @staticmethod
+    def direct_source_key(engine, item, row=None):
+        if engine.ENGINE_ID == 'cd2' and (item.local_path or '').startswith('cd2:/'):
+            return item.local_path
+        saved = DownloadUtil.saved_source(item)
+        source = (row or {}).get('source_file_id') or saved.get('source_file_id') or ''
+        task_id = (DownloadUtil.pikpak_task_id(engine, item) if engine.ENGINE_ID == 'pikpak'
+                   else item.engine_task_id)
+        return 'direct-url:' + '/'.join(quote(str(value), safe='') for value in
+            (engine.ENGINE_ID, task_id, source))
+
+    @classmethod
+    def copy_direct_urls(cls, item, destination, options, description='', **run_options):
+        from .util_block import DownloadBlock
+        from .worker.rclone_logging import FileQuota, URLCopy, header_args, redact_url_error
+        engine = cls.direct_url_engine(item)
+        transfer = URLCopy(FileQuota)
+        def stopped():
+            return UploadUtil.transfer_stopped(item.id) or DownloadBlock.stopped(item.id)
+
+        def execute(filename, headers, batch):
+            if stopped():
+                raise RuntimeError('사용자 전송 중단')
+            command = ['rclone', 'copyurl', '--urls', filename, destination, *options, *header_args(headers)]
+            return UploadUtil.run_rclone(command, description, item_id=item.id,
+                file_size=batch.total, log_observer=batch.observe,
+                sensitive_values=[f['url'] for f in batch.files] + list(headers.values()), **run_options)
+        try:
+            def files(paths):
+                if stopped():
+                    raise RuntimeError('사용자 전송 중단')
+                return cls.direct_url_files(engine, item, paths)
+            success, output = transfer.run(files, execute)
+        except Exception as exc:
+            output = cls.log_engine_error(engine, '직접 URL 전송', redact_url_error(str(exc)))
+            success = False
+        if (success or not transfer.can_fallback(output) or not cls.direct_url_fallback_enabled(engine) or
+                stopped() or FeederUtil.item_engine_disabled(item)):
+            return success, output, transfer
+        source = cls.direct_url_fallback_source(engine, item)
+        if source and getattr(engine, 'ENGINE_ID', '') == 'cd2':
+            config_path = options[options.index('--config') + 1] if '--config' in options else ''
+            error = engine.webdav_config_error(config_path)
+            if error:
+                logger.warning('[HTTP 전송 폴백] 작업 #%s: %s', item.id, error)
+                source = None
+        if stopped() or FeederUtil.item_engine_disabled(item):
+            return False, output, transfer
+        if not source:
+            cls.report_direct_url_fallback(item.id, 'skipped')
+            return False, output, transfer
+        cls.report_direct_url_fallback(item.id, 'started')
+        quota = transfer.begin_fallback()
+        success, output = UploadUtil.run_rclone(
+            ['rclone', 'copy', *options, *FeederUtil.get_rclone_exclude_options(), '--', source, destination],
+            description, item_id=item.id, file_size=transfer.total, quota=quota, **run_options)
+        if success:
+            quota.stats_seen = True
+        cls.report_direct_url_fallback(item.id, 'completed' if success else 'failed')
+        return success, output, transfer
+
     @staticmethod
     def is_single_file(name: str, source_path: str = '') -> bool:
         if source_path and os.path.exists(source_path):
@@ -1677,13 +2284,15 @@ class DownloadUtil:
         }
 
     @classmethod
-    def reserve_output_folder(cls, item, source_name: str = '') -> str:
+    def reserve_output_folder(cls, item, source_name: str = '', commit=True) -> str:
         """실물 존재 여부와 무관하게 DB의 이전 이름 이력을 기준으로 출력 폴더명을 확정한다."""
         if item.output_folder_name:
             return item.output_folder_name
         from .model_download import ModelDownload
         raw_name = source_name or item.source_file_name or item.file_name or item.title or f'item_{item.id}'
-        base = os.path.splitext(raw_name)[0] if cls.is_single_file(raw_name, item.local_path or '') else raw_name
+        is_directory = cls.saved_source(item).get('cd2_is_directory')
+        single_file = not is_directory if is_directory is not None else cls.is_single_file(raw_name, item.local_path or '')
+        base = os.path.splitext(raw_name)[0] if single_file else raw_name
         rows = db.session.query(ModelDownload.id, ModelDownload.source_file_name,
                                 ModelDownload.file_name, ModelDownload.output_folder_name,
                                 ModelDownload.title).filter(ModelDownload.id != item.id).all()
@@ -1704,7 +2313,8 @@ class DownloadUtil:
                 result = f'{result}_{item.id}'
         item.source_file_name = raw_name
         item.output_folder_name = result
-        db.session.commit()
+        if commit:
+            db.session.commit()
         return result
 
     @staticmethod
@@ -1731,76 +2341,19 @@ class DownloadUtil:
             return mount or vpath
 
     @staticmethod
-    def engine_error_detail(engine, error, limit=16384, sensitive_values=None):
-        """진단용 호스트·경로·줄바꿈을 보존하고 인증 값만 가린다."""
-        from urllib.parse import urlsplit
-        text = error.decode('utf-8', errors='replace') if isinstance(error, bytes) else str(error)
-        secrets = set(getattr(engine, '_error_secrets', ())) if getattr(engine, 'ENGINE_ID', '') == 'pikpak' else set()
-
-        def collect(values):
-            if not isinstance(values, dict):
-                return
-            for key, value in values.items():
-                if isinstance(value, dict):
-                    collect(value)
-                elif isinstance(value, str) and value and re.search(
-                        r'password|passwd|token|cookie|secret|api.?key|authorization|username|device.?id|user.?id|^sub$|^user$|^url$|error_url', str(key), re.I):
-                    secrets.add(value)
-
-        collect(getattr(engine, 'config', {}))
-        collect(getattr(engine, 'session', {}))
-        collect(sensitive_values)
-        if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
-            engine._error_secrets = secrets
-        # HTTP 라이브러리의 자유 형식 예외 인자는 임의의 폐기된 비밀을 포함할 수 있다.
-        # 필드 없는 내용은 제한하고 분류 가능한 전송 원인만 보존한다.
-        if (getattr(engine, 'ENGINE_ID', '') == 'pikpak' and isinstance(error, Exception)
-                and not isinstance(error, RuntimeError)):
-            causes = re.findall(
-                r'(?i)\b(?:connection (?:refused|reset|aborted)|(?:read |connect |connection )?timed? out|'
-                r'timeout|name or service not known|temporary failure in name resolution|'
-                r'nodename nor servname provided|network is unreachable|no route to host|'
-                r'certificate verify failed|certificate_verify_failed|SSL|TLS|DNS|TCP|'
-                r'errno[ :]*-?\d+)\b', text)
-            endpoints = re.findall(r'''(?i)https?://[^\s<>"']+''', text)
-            text = ' · '.join(dict.fromkeys(causes + endpoints)) + ' [비구조화 예외 인자 숨김]'
-        urls = []
-
-        def safe_url(match):
-            try:
-                url = urlsplit(match.group())
-                host = url.hostname or ''
-                if ':' in host:
-                    host = '[' + host + ']'
-                if url.port:
-                    host += ':' + str(url.port)
-                value = url.scheme + '://' + host + url.path
-                if url.query or url.fragment:
-                    value += '?[인증쿼리숨김]'
-            except ValueError:
-                value = '[인증 URL 숨김]'
-            urls.append(value)
-            return f'__FEEDER_DIAGNOSTIC_URL_{len(urls)-1}__'
-
-        text = re.sub(r'(?i)https?://[^\s<>"\']+', safe_url, text)
-        text = re.sub(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?\b', '[JWT 숨김]', text)
-        text = re.sub(r'(?im)\b(?:set-cookie|cookie)\s*:\s*[^\r\n]+', 'Cookie: [인증 정보 숨김]', text)
-        text = re.sub(r'''(?ix)(["']?(?:captcha_token|x-captcha-token|cookie|set-cookie|device[_-]?id|user[_-]?id|username|user|sub)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)''', r'\1[인증 정보 숨김]', text)
-        text = '\n'.join(redact_log(line, limit=len(line) + 1) for line in text.splitlines())
-        for index, url in enumerate(urls):
-            url = re.sub(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?\b', '[JWT 숨김]', url)
-            text = text.replace(f'__FEEDER_DIAGNOSTIC_URL_{index}__', url)
-        for secret in sorted(secrets, key=len, reverse=True):
-            text = text.replace(secret, '[인증 정보 숨김]')
-        return text if len(text) <= limit else text[:limit] + '\n[상세 로그 잘림]'
+    def engine_error_detail(engine, error, limit=None, sensitive_values=None):
+        """엔진 오류 원문을 내용 변경 없이 문자열로 전달한다."""
+        return error.decode('utf-8', errors='replace') if isinstance(error, bytes) else str(error)
 
     @staticmethod
     def log_engine_error(engine, operation, error):
-        detail = DownloadUtil.engine_error_detail(engine, error)
+        detail = DownloadUtil.engine_error_detail(engine, error, limit=None)
+        if isinstance(error, Exception):
+            detail = f'{type(error).__name__}: {detail}'
         logger.warning('[EngineError][%s] %s\n%s',
             DownloadUtil.engine_error_detail(engine, getattr(engine, 'name', '')),
-            DownloadUtil.engine_error_detail(engine, operation), detail)
-        return detail
+            DownloadUtil.engine_error_detail(engine, operation, limit=None), detail)
+        return DownloadUtil.engine_error_detail(engine, error)
 
     @staticmethod
     def registration_failure(engine, error):
@@ -1823,7 +2376,7 @@ class DownloadUtil:
         kind = 'permanent' if str(code).split('.')[-1] in ('INVALID_ARGUMENT', 'UNIMPLEMENTED') else 'unknown' if submitted else 'transient'
         not_submitted = not submitted or isinstance(error, requests.exceptions.ConnectTimeout) or kind == 'permanent'
         engine._registration_failure = {'kind': kind, 'not_submitted': not_submitted}
-        detail = DownloadUtil.engine_error_detail(engine, error) if getattr(engine, 'ENGINE_ID', '') == 'pikpak' else str(error)
+        detail = DownloadUtil.engine_error_detail(engine, error, limit=None)
         return DownloadUtil.log_engine_error(engine, operation or ('등록 요청' if submitted else '연결 확인'),
             f'{type(error).__name__} {code}: {detail}')
 
@@ -1914,6 +2467,21 @@ class DownloadUtil:
         schemas = []
         for e_id, e_cls in cls._engine_classes.items():
             config_schema = list(getattr(e_cls, 'CONFIG_SCHEMA', []))
+            if getattr(e_cls, 'DIRECT_URL_SUPPORTED', False):
+                config_schema = [field for field in config_schema if field.get('name') != 'cd2_direct_worker']
+                if not any(field.get('name') == 'direct_url_transfer' for field in config_schema):
+                    config_schema.append({'name': 'direct_url_transfer', 'label': 'HTTP(S) 직접 URL 전송',
+                        'type': 'checkbox', 'default': False,
+                        'desc': ('115 클라우드의 115open 원본 URL을 CD2 API로 발급합니다. 파일 데이터는 CD2 마운트/프록시를 경유하지 않습니다. '
+                                 '기존 cd2_direct_worker 설정만 저장된 경우에는 원격 워커에만 적용되며, 이 옵션을 명시하면 모든 지원 전송 경로에 우선 적용됩니다. '
+                                 '로컬 스테이징 ON이면 기존 경로를 사용합니다.' if e_id == 'cd2' else
+                                 '각 엔진이 원본 HTTP(S) URL을 전송 직전에 발급하며 Feeder 본체/원격 워커가 Rclone copyurl로 전송합니다. '
+                                 '로컬 스테이징 ON에서는 기존 전송 경로를 사용합니다.')})
+                direct_index = next(i for i, field in enumerate(config_schema) if field['name'] == 'direct_url_transfer')
+                config_schema.insert(direct_index + 1, {
+                    'name': 'direct_url_rclone_fallback', 'label': '실패시 Rclone 리모트로 재시도',
+                    'type': 'checkbox', 'default': True, 'depends_on': 'direct_url_transfer',
+                    'desc': 'HTTP 직접 전송이 실패하면 동일 원본을 Rclone 리모트로 다시 전송합니다.'})
             if e_id == 'alldebrid' and not any(f.get('name') == 'webdav_failure_timeout_hours' for f in config_schema):
                 config_schema.append({
                     'name': 'webdav_failure_timeout_hours', 'label': 'WebDAV 실패 유예 (시간)',
@@ -1956,6 +2524,7 @@ class DownloadUtil:
         FeederUtil.ensure_custom_dirs()
         cls._transporter_classes = {
             LocalTransporter.TRANSPORTER_ID: LocalTransporter,
+            RcloneMoveTransporter.TRANSPORTER_ID: RcloneMoveTransporter,
             RcloneSimpleTransporter.TRANSPORTER_ID: RcloneSimpleTransporter,
             GDrivePoolTransporter.TRANSPORTER_ID: GDrivePoolTransporter,
             RemoteWorkerTransporter.TRANSPORTER_ID: RemoteWorkerTransporter,
@@ -2022,6 +2591,121 @@ class DownloadUtil:
             result = FeederUtil.extract_info_hash('magnet:?xt=urn:btih:' + result) or result
         return result
 
+    @staticmethod
+    def saved_source(item):
+        source = (getattr(item, 'upload_state', None) or {}).get('download_source')
+        return source if isinstance(source, dict) else {}
+
+    @classmethod
+    def pikpak_task_id(cls, engine, item):
+        source = cls.saved_source(item)
+        name = str(engine.name).strip().lower()
+        if str(source.get('engine_name') or '').strip().lower() == name and source.get('task_id'):
+            return str(source['task_id'])
+        if str(item.current_engine_name or '').strip().lower() == name:
+            return str(item.engine_task_id or '')
+        return ''
+
+    @classmethod
+    def ensure_pikpak_source(cls, item):
+        """미시작 PikPak 이송에 완료 결과 경로를 준비한다."""
+        config = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
+        if config.get('engine_type') != 'pikpak' or FeederUtil.transfer_destination_locked(item):
+            return True
+        engine = None
+        try:
+            engine = cls.create_engine(config)
+            if not engine or getattr(engine, 'ENGINE_ID', '') != 'pikpak':
+                raise RuntimeError('PikPak 소유 엔진 확인 필요')
+            task_id = cls.pikpak_task_id(engine, item)
+            if not task_id:
+                raise RuntimeError('PikPak 저장 작업 ID 확인 필요')
+            rows, error = engine.get_status([task_id], resolve_paths=False)
+            exact = [row for row in rows if str(row.get('task_id')) == task_id]
+            if error or len(exact) != 1:
+                raise RuntimeError(error or 'PikPak 완료 작업 ID 확인 불가')
+            row = exact[0]
+            if cls.direct_url_enabled(engine, item):
+                source = engine.completed_url_source(row, item)
+                path = cls.direct_source_key(engine, item, row)
+            else:
+                meta, path = engine.verified_completed_source(row, item)
+                source = dict(cls.saved_source(item), engine_name=engine.name, task_id=task_id,
+                              source_file_id=str(meta['id']), source_kind=meta['kind'])
+            if not (item.local_path and os.path.exists(item.local_path)):
+                item.local_path = path
+            item.upload_state = dict(item.upload_state or {}, download_source=source)
+            if (item.error_message or '').startswith(('PikPak 전송 전 등록/결과물 귀속 확인 대기:',
+                                                       'PikPak 전송 전 완료 결과 확인 대기:')):
+                item.error_message = None
+            db.session.commit()
+            return True
+        except Exception as exc:
+            item.error_message = 'PikPak 전송 전 완료 결과 확인 대기: ' + cls.engine_error_detail(engine, str(exc))
+            db.session.commit()
+            return False
+
+    @classmethod
+    def match_download_source(cls, engine, item, row):
+        if getattr(engine, 'ENGINE_ID', '') != 'pikpak':
+            target_hash = cls._queue_hash(FeederUtil.extract_info_hash(item.magnet) or item.infohash)
+            return cls._queue_match(row, target_hash, '', False)
+        task_id = cls.pikpak_task_id(engine, item)
+        if not task_id or str(row.get('task_id') or row.get('id') or '') != task_id:
+            return False
+        target_hash = cls._queue_hash(item.infohash)
+        if row.get('hash') and target_hash and cls._queue_match(row, target_hash, '', False) is not True:
+            return False
+        source = cls.saved_source(item)
+        if (str(source.get('task_id') or '') == task_id and source.get('source_file_id') and row.get('source_file_id') and
+                str(source['source_file_id']) != str(row['source_file_id'])):
+            return False
+        from .model_download import ModelDownload
+        if getattr(item, 'id', None) is not None and db.session.query(ModelDownload.id).filter(
+                ModelDownload.id != item.id,
+                ModelDownload.status.notin_(['failed', 'cancelled', 'blocked']),
+                or_(and_(ModelDownload.current_engine_name == engine.name, ModelDownload.engine_task_id == task_id),
+                    and_(ModelDownload.upload_state['download_source']['engine_name'].as_string() == engine.name,
+                         ModelDownload.upload_state['download_source']['task_id'].as_string() == task_id))).first():
+            return False
+        return True
+
+    @classmethod
+    def registration_source(cls, engine, item, task_id, upload_path):
+        return {'engine_name': item.current_engine_name, 'task_id': str(task_id), 'upload_path': upload_path}
+
+    @staticmethod
+    def is_unbound_legacy_path(item):
+        """실물·식별자·접수 기록도 없고 설정에 연결되지 않은 실패 경로만 초기화 대상으로 삼는다."""
+        state = item.upload_state or {}
+        path = item.local_path or ''
+        if (item.status not in ('failed', 'cancelled') or not path or item.current_engine_name or item.engine_task_id or
+                any(key != 'routing' and value for key, value in state.items()) or
+                any(getattr(item, key, None) for key in ('engine_added_time', 'remote_missing_since', 'last_status_time',
+                    'source_unavailable_since', 'gdrive_account', 'video_manifest')) or os.path.lexists(path) or
+                path.startswith(('http:', 'https:', 'cd2:'))):
+            return False
+        if ':' not in path:
+            return False
+        if ':' in path:
+            remote = path.split(':', 1)[0]
+            for engine in FeederUtil.get_downloaders():
+                if engine.get('engine_type') == 'pikpak' and remote == str(engine.get('remote_name') or 'pikpak'):
+                    return False
+                if remote in {str(engine.get(key) or '') for key in ('remote_name', 'webdav_remote_name', 'webdav_remote', 'rclone_source_remote')}:
+                    return False
+            conf = P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path')
+            if conf:
+                parser = configparser.RawConfigParser(interpolation=None)
+                try:
+                    with open(conf, encoding='utf-8') as stream:
+                        parser.read_file(stream)
+                except (OSError, UnicodeError, configparser.Error):
+                    return False
+                if parser.has_section(remote):
+                    return False
+        return True
+
     @classmethod
     def _queue_match(cls, row, target_hash, target_tid, same_engine):
         """해시의 명시적 불일치는 ID보다 우선하며 식별 불가는 None으로 남긴다."""
@@ -2074,6 +2758,7 @@ class DownloadUtil:
                     raise RuntimeError(f'{engine_name}: 엔진 연결 실패 ({type(exc).__name__})') from None
                 if not engine:
                     raise RuntimeError(f'{engine_name}: 다운로더를 로드하지 못했습니다.')
+                is_pikpak = getattr(engine, 'ENGINE_ID', '') == 'pikpak'
 
                 def read_queue():
                     try:
@@ -2084,8 +2769,13 @@ class DownloadUtil:
                         raise RuntimeError(f'{engine_name}: 큐 조회 실패: {error}')
                     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
                         raise RuntimeError(f'{engine_name}: 큐 응답 형식을 확인하지 못했습니다.')
+                    if is_pikpak:
+                        saved_id = cls.pikpak_task_id(engine, item)
+                        exact = [row for row in rows if saved_id and str(row.get('task_id') or row.get('id') or '') == saved_id]
+                        if len(exact) > 1 or any(cls.match_download_source(engine, item, row) is not True for row in exact):
+                            raise RuntimeError('PikPak 작업 ID 중복/원본 불일치 · 삭제/부재 판정 보류')
                     for row in rows:
-                        if cls._queue_match(row, target_hash, target_tid, same_engine) is True:
+                        if (cls.match_download_source(engine, item, row) if is_pikpak else cls._queue_match(row, target_hash, target_tid, same_engine)) is True:
                             tid = str(row.get('task_id') or row.get('id') or '')
                             if tid:
                                 pending_ids.add(tid)
@@ -2096,7 +2786,7 @@ class DownloadUtil:
                 def targets(rows):
                     ids = []
                     for row in rows:
-                        match = cls._queue_match(row, target_hash, target_tid, same_engine)
+                        match = cls.match_download_source(engine, item, row) if is_pikpak else cls._queue_match(row, target_hash, target_tid, same_engine)
                         if match is None:
                             raise RuntimeError(f'{engine_name}: 콘텐츠 해시 등 식별 정보가 없어 큐 대상 부재를 확인할 수 없습니다.')
                         if match:
@@ -2112,7 +2802,8 @@ class DownloadUtil:
                     failed = False
                     for tid in ids:
                         try:
-                            failed = not engine.delete_task(tid) or failed
+                            deleted = engine.delete_task(tid, item=item) if is_pikpak else engine.delete_task(tid)
+                            failed = not deleted or failed
                         except Exception as exc:
                             raise RuntimeError(f'{engine_name}: 큐 작업 삭제 실패 ({type(exc).__name__})') from None
                     remaining = targets(read_queue())
@@ -2132,14 +2823,49 @@ class DownloadUtil:
         return deferred if defer_errors else None
 
     @classmethod
-    def delete_remote_tasks(cls, item, strict=False, verify_absent=False, defer_errors=False):
+    def initialize_source(cls, item):
+        """기록된 소유 엔진의 작업·파일만 정리하며 실패는 호출자에게 알린다."""
+        source = cls.saved_source(item)
+        wait = (item.upload_state or {}).get('registration_wait') or {}
+        name = source.get('engine_name') or item.current_engine_name or wait.get('engine')
+        task_id = source.get('task_id') or item.engine_task_id or wait.get('received_task_id')
+        warnings = []
+        engine = None
+        try:
+            config = FeederUtil.get_downloader_by_name(name) or {}
+            engine = cls.create_engine(config) if config else None
+            if not engine:
+                raise RuntimeError('기존 소유 엔진 설정/연결을 확인하지 못했습니다.')
+            if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                try:
+                    engine.delete_download_source(item)
+                except Exception as exc:
+                    warnings.append(cls.log_engine_error(engine, '초기화 결과 파일 삭제 실패', exc))
+            if not task_id:
+                raise RuntimeError('기록된 작업 ID가 없어 기존 작업 삭제를 수행하지 못했습니다.')
+            if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                deleted = engine.delete_task(str(task_id), item=item)
+            elif config.get('engine_type') in ('qbittorrent', 'cd2'):
+                deleted = engine.delete_task(str(task_id), delete_files=True)
+            else:
+                deleted = engine.delete_task(str(task_id))
+            if not deleted:
+                raise RuntimeError('기존 작업·다운로드 결과 정리 요청이 실패했습니다.')
+        except Exception as exc:
+            warnings.append(cls.log_engine_error(engine, '초기화 원격 정리 실패', exc))
+        return warnings
+
+    @classmethod
+    def delete_remote_tasks(cls, item, strict=False, verify_absent=False, defer_errors=False, extra_engine_names=None):
         """일반 정리의 정책은 유지하고 큐 부재 확인은 명시적 요청에만 수행한다."""
         if verify_absent:
             return cls._delete_remote_tasks_verified(item, defer_errors=defer_errors)
         target_hash = cls._queue_hash(FeederUtil.extract_info_hash(item.magnet) or item.infohash)
         target_tid = str(item.engine_task_id or '')
         names = ([item.current_engine_name] if item.current_engine_name else []) + list(item.priority_chain or [])
-        if not names:
+        if extra_engine_names is not None:
+            names.extend(extra_engine_names)
+        elif not names:
             names = [cfg.get('name') for cfg in FeederUtil.get_downloaders() if cfg.get('enabled', True)]
         seen = set()
         for engine_name in names:
@@ -2160,23 +2886,29 @@ class DownloadUtil:
                 continue
             try:
                 rows, error = [], ''
+                is_pikpak = getattr(engine, 'ENGINE_ID', '') == 'pikpak'
                 if target_hash or (same_engine and target_tid):
                     try:
                         rows, error = engine.get_status()
                     except Exception as exc:
                         error = str(exc)
                 ids = [str(row.get('task_id') or row.get('id') or '') for row in rows
-                       if cls._queue_match(row, target_hash, target_tid, same_engine) is True]
+                       if (cls.match_download_source(engine, item, row) if is_pikpak else cls._queue_match(row, target_hash, target_tid, same_engine)) is True]
+                if is_pikpak and (error or getattr(engine, 'status_list_complete', True) is not True or len(ids) > 1):
+                    raise RuntimeError('PikPak 이력 삭제용 전체 목록/고유 작업 ID 미확인')
                 # 직접 저장한 ID도 같은 엔진에서 해시 불일치가 보이면 삭제하지 않는다.
-                if same_engine and target_tid and not any(str(row.get('task_id') or row.get('id') or '') == target_tid for row in rows):
+                if not is_pikpak and same_engine and target_tid and not any(str(row.get('task_id') or row.get('id') or '') == target_tid for row in rows):
                     ids.insert(0, target_tid)
                 for tid in dict.fromkeys(tid for tid in ids if tid):
-                    deleted = engine.delete_task(tid)
+                    deleted = engine.delete_task(tid, item=item) if is_pikpak else engine.delete_task(tid)
                     if strict and not deleted:
                         statuses, failure = engine.get_status()
                         if failure or any(str(row.get('task_id') or row.get('id') or '') == tid for row in statuses):
                             raise RuntimeError(f'{engine_name}: 원격 작업 삭제 실패 ({tid})')
-                    logger.info('[DownloadUtil] [%s] 원격 소스 작업 정리: ID=%s', engine_name, tid)
+                    if deleted:
+                        logger.info('[DownloadUtil] [%s] 원격 소스 작업 정리: ID=%s', engine_name, tid)
+                    else:
+                        logger.debug('[DownloadUtil] [%s] 원격 소스 삭제 응답 미확정: ID=%s', engine_name, tid)
                 if strict and error:
                     raise RuntimeError(f'{engine_name}: 원격 작업 목록 조회 실패: {error}')
             except Exception as exc:

@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 
-from rclone_logging import redact_log, FileQuota
+from rclone_logging import FileQuota, URLCopy, header_args, redact_url_error, remote_path
 
 from .jobs import validate_payload
 from .configuration import Configurations
@@ -92,8 +92,8 @@ class Worker:
             while not self._stop.is_set():
                 try:
                     job = self.store.claim()
-                except sqlite3.Error:
-                    logger.warning('작업 저장소 조회 지연 · 다음 순회에서 재확인합니다.')
+                except sqlite3.Error as exc:
+                    logger.warning('작업 저장소 조회 지연 · 다음 순회에서 재확인: %s', exc)
                     self._wake.wait(.5)
                     self._wake.clear()
                     continue
@@ -132,8 +132,8 @@ class Worker:
     def _run_job(self, job):
         try:
             self._execute(job)
-        except sqlite3.Error:
-            logger.warning('작업 %s 저장소 처리 지연 · 전송 상태 재확인이 필요합니다.', job['job_id'])
+        except sqlite3.Error as exc:
+            logger.warning('작업 %s 저장소 처리 지연 · 전송 상태 재확인: %s', job['job_id'], exc)
         except Exception:
             self._fail('작업 실행 중단')
         finally:
@@ -151,46 +151,46 @@ class Worker:
         options = Configurations(self.store.database, self.store.events).get(job['config_version'])['rclone']
         # 검증해 저장한 작업별 값만 적용하고 경로는 -- 뒤에 둔다.
         return [str(self.settings.rclone_binary), '--config', str(self.settings.rclone_config),
-            'copyurl' if entry else 'copy', '--transfers', str(job.get('rclone_transfers', options['transfers'])),
+            'copyurl' if entry else 'copy', *(['--urls'] if entry else []),
+            '--transfers', str(job.get('rclone_transfers', options['transfers'])),
             *job['rclone_extra_args'],
             '--stats', f"{options['stats_interval_seconds']}s", '--stats-log-level', 'INFO',
             '--use-json-log', '--log-level', 'INFO',
             *[value for pattern in job.get('exclude_patterns', []) for value in ('--exclude', pattern)],
             *(['--drive-impersonate', job['drive_impersonate']] if job.get('drive_impersonate') else []),
-            *[argument for key, value in (entry or {}).get('headers', {}).items()
-              for argument in (['--user-agent', value] if key.lower() == 'user-agent' else ['--header-download', key + ': ' + value])],
-            '--', entry['url'] if entry else job['source'],
-            job['destination'].rstrip('/') + '/' + entry['relative_path'] if entry else job['destination']]
+            *header_args((entry or {}).get('headers', {})),
+            '--', entry['csv'] if entry else job['source'], job['destination']]
 
     def _execute(self, job):
         process = None
         selector = selectors.DefaultSelector()
         error = None
-        tail = bytearray()
-        termination = None
-        forced = False
-        errors = deque(maxlen=8)
+        errors = []
         quota = FileQuota()
         url_mode = job.get('source_kind', 'remote') == 'url_files'
-        files = job.get('source_files', []) if url_mode else [None]
-        completed_bytes = 0
-        total_bytes = sum(entry['size'] for entry in files) if url_mode else None
-        entry = None
-        secrets = [self.settings.api_token]
-        if url_mode:
-            for file in files:
-                secrets.extend([file['url'], *file['headers'].values()])
+        transfer = URLCopy(FileQuota) if url_mode else None
+        reading_urls = url_mode
+        allow_fallback = False
+        secrets = ()
+        header_secrets = set()
+        last_error = None
 
         def charged():
-            amount = quota.charged_bytes()
-            return completed_bytes + amount if url_mode and amount is not None else amount
+            return (transfer if url_mode else quota).charged_bytes()
 
-        def remember(message):
-            message = redact_log(message, secrets)
-            if message and (not errors or errors[-1] != message):
-                errors.append(message)
+        def remember(message, level='error'):
+            detail = str(message)
+            if reading_urls:
+                detail = redact_url_error(detail, secrets)
+            if detail:
+                if level in ('warning', 'notice'):
+                    logger.warning('작업 %s: %s', job['job_id'], detail)
+                else:
+                    logger.error('작업 %s: %s', job['job_id'], detail)
+                errors.append(detail)
 
         def consume(line):
+            nonlocal last_error
             try:
                 try:
                     log = json.loads(line)
@@ -198,123 +198,175 @@ class Worker:
                     text = line.decode('utf-8', errors='replace') if isinstance(line, (bytes, bytearray)) else line
                     if any(word in text.lower() for word in ('error', 'failed', 'fatal')):
                         remember(text)
+                        if reading_urls:
+                            transfer.ambiguous = True
+                    elif any(word in text.lower() for word in ('warning', 'notice')):
+                        remember(text, level='warning')
                     return
                 if not isinstance(log, dict):
                     return
-                if url_mode:
-                    # copyurl의 로그 객체명 대신 CD2 메타데이터 경로로 파일별 정산한다.
-                    if log.get('object'):
-                        log['object'] = entry['relative_path']
-                    if isinstance(log.get('stats'), dict):
-                        log['stats'] = dict(log['stats'])
-                        log['stats']['transferring'] = [dict(value, name=entry['relative_path'], size=entry['size'])
-                            for value in log['stats'].get('transferring') or [] if isinstance(value, dict)]
-                quota.observe(log)
+                if reading_urls:
+                    transfer.observe(log)
+                else:
+                    quota.observe(log)
                 if isinstance(log.get('stats'), dict):
-                    stats = dict(log['stats'])
-                    if url_mode:
-                        current_bytes = min(entry['size'], max(0, int(stats.get('bytes') or 0)))
-                        # copyurl은 transferring 배열 없이 바이트 통계만 보낼 수도 있다.
-                        if current_bytes:
-                            quota._start(entry['relative_path'], entry['size'], current_bytes)
-                        stats.update(bytes=completed_bytes + current_bytes, totalBytes=total_bytes)
-                        speed = stats.get('speed') or 0
-                        stats['eta'] = max(0, total_bytes - stats['bytes']) / speed if speed > 0 else None
                     self.store.accounting(job['job_id'], charged())
-                    self.store.progress(job['job_id'], stats)
-                    if log['stats'].get('lastError'):
+                    self.store.progress(job['job_id'], log['stats'])
+                    if log['stats'].get('lastError') and log['stats']['lastError'] != last_error:
                         remember(log['stats']['lastError'])
-                if log.get('level') in ('error', 'critical'):
-                    remember(' · '.join(str(log[key]) for key in ('object', 'msg', 'error') if log.get(key)))
+                        last_error = log['stats']['lastError']
+                level = str(log.get('level', '')).lower()
+                if level in ('error', 'critical', 'fatal', 'warning', 'notice'):
+                    remember(line.decode('utf-8', errors='replace') if isinstance(line, (bytes, bytearray)) else line, level=level)
             except (ValueError, TypeError, OverflowError):
                 pass
 
-        try:
-            validate_payload({k: job[k] for k in ('job_id', 'source', 'destination', 'config_version', 'exclude_patterns', 'drive_impersonate', 'rclone_transfers', 'rclone_extra_args', 'session_id', 'source_kind', 'source_files') if k in job}, self.settings)
+        def stopped():
             current = self.store.get(job['job_id'])
-            if self._stop.is_set() or current['cancel_requested']:
-                self.store.finish(job['job_id'], None, '서비스 종료로 전송 시작이 중단됐습니다.')
-                return
-            # 전송 전 목록은 파일별 쿼터 계산에만 사용하며 실패해도 복사는 계속한다.
-            quota = FileQuota() if url_mode else FileQuota.inspect_source([
-                str(self.settings.rclone_binary), '--config', str(self.settings.rclone_config),
-                'lsjson', '--recursive', '--files-only', '--no-modtime', '--no-mimetype',
-                '--contimeout', '10s', '--timeout', '15s', '--retries', '1', '--low-level-retries', '1',
-                *[value for pattern in job.get('exclude_patterns', []) for value in ('--exclude', pattern)],
-                '--', job['source']], stopped=lambda: self._stop.is_set() or self.store.get(job['job_id'])['cancel_requested'])
-            current = self.store.get(job['job_id'])
-            if self._stop.is_set() or current['cancel_requested']:
-                self.store.accounting(job['job_id'], 0)
-                self.store.finish(job['job_id'], None, '전송 전 목록 조회 중 작업이 중단됐습니다.')
-                return
-            for entry in files:
-                current = self.store.get(job['job_id'])
-                if self._stop.is_set() or current['cancel_requested']:
-                    error = '전송이 중단됐습니다.'
-                    break
-                if url_mode:
-                    quota = FileQuota({entry['relative_path']: entry['size']})
-                if process is not None:
+            return self._stop.is_set() or not current or current['cancel_requested'] or current['status'] != 'running'
+
+        def wait_source():
+            while not stopped():
+                files = self.store.take_source(job['job_id'])
+                if files is not None:
+                    return files
+                self._stop.wait(.2)
+            raise RuntimeError('소스 공급 대기 중 전송이 중단됐습니다.')
+
+        def fetch(paths):
+            nonlocal allow_fallback
+            if paths is not None:
+                self.store.request_source(job['job_id'], paths)
+            source = wait_source()
+            allow_fallback = isinstance(source, dict)
+            if allow_fallback:
+                if source.get('error'):
+                    raise ValueError(source['error'])
+                return source['files']
+            return source
+
+        def execute_urls(filename, headers, batch):
+            nonlocal secrets
+            header_secrets.update(headers.values())
+            secrets = [file['url'] for file in batch.files] + list(header_secrets)
+            return execute(self.command(job, {'csv': filename, 'headers': headers}))
+
+        def execute(command):
+            nonlocal process, last_error
+            if stopped():
+                return False, '전송이 중단됐습니다.'
+            errors.clear()
+            last_error = None
+            if process is not None:
+                self._terminate(process, force=True)
+                process.wait()
+                process.stderr.close()
+            process = subprocess.Popen(
+                [sys.executable, '-B', '-m', 'app.child', str(os.getpid())] + command,
+                cwd=Path(__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
+                env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+            )
+            os.set_blocking(process.stderr.fileno(), False)
+            selector.register(process.stderr, selectors.EVENT_READ)
+            eof, forced, termination = False, False, None
+            tail = bytearray()
+            while True:
+                if termination is None and stopped():
+                    termination = time.monotonic()
+                    self._terminate(process)
+                if termination is not None and not forced and time.monotonic()-termination >= 5:
                     self._terminate(process, force=True)
-                    process.wait()
-                    process.stderr.close()
-                process = subprocess.Popen(
-                    [sys.executable, '-B', '-m', 'app.child', str(os.getpid())] + (self.command(job, entry) if url_mode else self.command(job)),
-                    cwd=Path(__file__).resolve().parents[1], stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
-                    env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
-                )
-                os.set_blocking(process.stderr.fileno(), False)
-                selector.register(process.stderr, selectors.EVENT_READ)
-                eof = False
-                tail.clear()
-                while True:
-                    current = self.store.get(job['job_id'])
-                    if termination is None and (self._stop.is_set() or current['cancel_requested']):
-                        termination = time.monotonic()
-                        if self._stop.is_set() and not current['cancel_requested']:
-                            error = '서비스 종료로 전송이 중단됐습니다.'
-                        self._terminate(process)
-                    if termination is not None and not forced and time.monotonic()-termination >= 5:
-                        self._terminate(process, force=True)
-                        forced = True
-                    if not eof:
-                        for key, _ in selector.select(timeout=.2):
-                            data = os.read(key.fileobj.fileno(), 16384)
-                            if not data:
-                                selector.unregister(key.fileobj)
-                                eof = True
-                                break
-                            tail.extend(data)
-                            while b'\n' in tail:
-                                line, _, remainder = tail.partition(b'\n')
-                                tail[:] = remainder
-                                if len(line) <= 65536:
-                                    consume(line)
-                            if len(tail) > 65536:
-                                tail.clear()
-                    else:
-                        time.sleep(.05)
-                    if process.poll() is not None and eof:
-                        if tail:
-                            consume(tail)
-                        break
-                if process.returncode and error is None:
-                    error = f'Rclone 종료 코드 {process.returncode}'
-                    if errors:
-                        error += '\n' + '\n'.join(errors)
-                if error or termination is not None:
+                    forced = True
+                if not eof:
+                    for key, _ in selector.select(timeout=.2):
+                        data = os.read(key.fileobj.fileno(), 16384)
+                        if not data:
+                            selector.unregister(key.fileobj)
+                            eof = True
+                            break
+                        tail.extend(data)
+                        while b'\n' in tail:
+                            line, _, remainder = tail.partition(b'\n')
+                            tail[:] = remainder
+                            consume(line)
+                else:
+                    time.sleep(.05)
+                if process.poll() is not None and eof:
+                    if tail:
+                        consume(tail)
                     break
+            if termination is not None:
+                if reading_urls:
+                    transfer.ambiguous = True
+                    transfer.interrupted = True
+                return False, '전송이 중단됐습니다.'
+            if reading_urls:
+                transfer.observe({'rclone_exit_code': process.returncode})
+            message = ''
+            if process.returncode:
+                message = f'Rclone 종료 코드 {process.returncode}'
+                if errors:
+                    message += '\n' + '\n'.join(errors)
+            return process.returncode == 0, message
+
+        try:
+            validate_payload({k: job[k] for k in ('job_id', 'source', 'destination', 'config_version', 'exclude_patterns', 'drive_impersonate', 'rclone_transfers', 'rclone_extra_args', 'session_id', 'source_kind') if k in job}, self.settings)
+            if not stopped():
                 if url_mode:
-                    completed_bytes += entry['size']
-                    quota = FileQuota()
-                    quota.stats_seen = True
-                    self.store.progress(job['job_id'], {'bytes': completed_bytes, 'totalBytes': total_bytes, 'speed': 0})
+                    try:
+                        success, output = transfer.run(fetch, execute_urls)
+                    except ValueError as exc:
+                        success, output = False, redact_url_error(str(exc), secrets)
+                    if not success and allow_fallback and not stopped() and transfer.can_fallback(output):
+                        self.store.request_source(job['job_id'], None, rclone_fallback=True)
+                        path = wait_source()['fallback_source']
+                        try:
+                            source_name, _ = remote_path(path)
+                            allowed = (self.settings.validate_remotes(source_types=('webdav',))
+                                       if job['source'].startswith('cd2:/') else self.settings.validate_remotes())
+                            if source_name not in allowed['source']:
+                                path = None
+                            if source_name == job['destination'].split(':', 1)[0]:
+                                path = None
+                        except ValueError:
+                            path = None
+                        if not path:
+                            self.store.rclone_fallback(job['job_id'], 'skipped')
+                        elif not stopped() and self.store.rclone_fallback(job['job_id'], 'started'):
+                            reading_urls = False
+                            quota = transfer.begin_fallback()
+                            success, output = execute(self.command(dict(job, source=path)))
+                            if success:
+                                quota.stats_seen = True
+                            self.store.rclone_fallback(job['job_id'], 'completed' if success else 'failed')
+                    if success:
+                        if transfer.total:
+                            self.store.progress(job['job_id'], {'bytes': transfer.total, 'totalBytes': transfer.total, 'speed': 0})
+                else:
+                    # 기존 리모트 복사에서만 원본 파일 목록을 조회한다.
+                    quota = FileQuota.inspect_source([
+                        str(self.settings.rclone_binary), '--config', str(self.settings.rclone_config),
+                        'lsjson', '--recursive', '--files-only', '--no-modtime', '--no-mimetype',
+                        '--contimeout', '10s', '--timeout', '15s', '--retries', '1', '--low-level-retries', '1',
+                        *[value for pattern in job.get('exclude_patterns', []) for value in ('--exclude', pattern)],
+                        '--', job['source']], stopped=stopped)
+                    success, output = execute(self.command(job))
+                if not success:
+                    error = output
+            else:
+                error = '서비스 종료 또는 작업 취소로 전송 시작이 중단됐습니다.'
         except Exception as exc:
-            error = f'전송 실행 실패: {type(exc).__name__}'
+            detail = redact_url_error(str(exc), secrets) if reading_urls else str(exc)
+            logger.error('작업 %s 실행 예외 %s: %s', job['job_id'], type(exc).__name__, detail)
+            error = f'{type(exc).__name__}: {detail}'
+            if url_mode and not reading_urls:
+                try:
+                    self.store.rclone_fallback(job['job_id'], 'failed')
+                except sqlite3.Error:
+                    logger.exception('작업 %s의 폴백 상태 저장 실패', job['job_id'])
         finally:
             if process is not None:
-                # 정상 종료 후에도 같은 그룹에 남은 보조 프로세스를 정리한다.
                 self._terminate(process, force=True)
                 process.wait()
                 process.stderr.close()
@@ -325,4 +377,4 @@ class Worker:
             self.store.accounting(job['job_id'], charged() if process is not None else 0)
             self.store.finish(job['job_id'], process.returncode if process is not None else None, error)
         except Exception as exc:
-            logger.error('작업 %s 결과 저장 미확인 (%s) · 기존 작업 ID를 유지합니다.', job['job_id'], type(exc).__name__)
+            logger.exception('작업 %s 결과 저장 미확인 · 기존 작업 ID 유지: %s', job['job_id'], exc)

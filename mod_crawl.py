@@ -107,7 +107,7 @@ class ModuleCrawl(PluginModuleBase):
                     if F.scheduler.is_include(self.get_scheduler_name()):
                         F.scheduler.remove_job(self.get_scheduler_name())
                         F.scheduler.add_job_instance(self)
-                        logger.info(f"[{self.name}] 설정 저장에 따른 스케줄러 주기 갱신 완료 ({P.ModelSetting.get(f'{self.name}_interval')}분)")
+                        logger.debug(f"[{self.name}] 설정 저장에 따른 스케줄러 주기 갱신 완료 ({P.ModelSetting.get(f'{self.name}_interval')}분)")
                 except Exception as ex:
                     logger.debug(f"[{self.name}] 스케줄러 갱신 예외: {ex}")
                 return ret
@@ -245,7 +245,7 @@ class ModuleCrawl(PluginModuleBase):
                             return jsonify({'ret': 'partial', 'list': test_results,
                                             'log': '일부 페이지 수신에 실패했습니다. 성공한 항목만 표시합니다.', 'diagnostic': result})
                     except Exception as exc:
-                        logger.warning('[CrawlTest] 수집 테스트 실패: %s', CrawlUtil._safe_network_log(exc))
+                        logger.warning('[CrawlTest] 수집 테스트 실패: %s', str(exc))
                         return jsonify({'ret': 'fail', 'log': '수집 테스트 처리에 실패했습니다. 플랫폼 로그를 확인하세요.'})
                     finally:
                         CrawlUtil.finish_execution()

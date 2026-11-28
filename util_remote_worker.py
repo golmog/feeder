@@ -15,7 +15,7 @@ from .setup import *
 from .util_base import FeederUtil
 from .model_download import ModelDownload, ModelDownloadStat
 from .remote_worker_client import WorkerClient, WorkerError, WorkerEvents
-from .worker.rclone_logging import redact_log, validate_extra_args
+from .worker.rclone_logging import HTTP_FALLBACK_MESSAGES, redact_url_error, validate_extra_args
 from .util_download_activity import DownloadActivity
 
 
@@ -29,7 +29,7 @@ class RemoteWorker:
     def settled_worker(remote, job):
         """종료 결과를 FF 체크포인트에 담아 승인 후에도 복구 근거를 남긴다."""
         result = {key: job.get(key) for key in ('status', 'error_type', 'rclone_exit_code', 'chargeable_bytes')}
-        result['error_message'] = redact_log(str(job.get('error_message') or ''), limit=3600)
+        result['error_message'] = str(str(job.get('error_message') or ''))
         if job.get('_missing'):
             result['status'] = 'missing'
         return dict(remote, settled=True, submission='accepted', result=result)
@@ -70,11 +70,23 @@ class RemoteWorker:
             cls._readiness.clear()
             return True
 
+    @staticmethod
+    def cached_wait_error(state):
+        exc = WorkerError(state['raw_error'], state['status'], state['code'])
+        exc.worker_wait_recorded = True
+        exc.wait_item_id = state.get('item_id')
+        exc.wait_engine_name = state.get('engine_name')
+        return exc
+
     @classmethod
-    def wait_for_worker(cls, client, exc, item_id=None):
+    def wait_for_worker(cls, client, exc, item_id=None, engine_name=None, *, preserve_wait=False):
         """워커 단위 대기를 기록하며 미접수 항목의 오류·재시도 기록은 바꾸지 않는다."""
         key, now = client.endpoint, time.monotonic()
         cached = cls._readiness.get(key)
+        replayed = getattr(exc, 'worker_wait_recorded', False)
+        if replayed:
+            item_id = getattr(exc, 'wait_item_id', item_id)
+            engine_name = getattr(exc, 'wait_engine_name', engine_name)
         code = exc.code
         reconnecting = code in ('unavailable', 'invalid_response') and cached and (
             cached['code'] == 'updating' or cached.get('update_confirmed'))
@@ -91,21 +103,38 @@ class RemoteWorker:
             'update_failed': ('error', '워커 업데이트 실패 · 서비스 로그를 확인해주세요.'),
         }.get(code, ('warning', '워커 연결·서비스 장애 대기'))
         unchanged = cached and cached['code'] == code
-        state = {'after': now + 10, 'message': message, 'status': exc.status, 'code': code, 'item_id': item_id,
+        raw_error = str(exc)
+        state = {'after': now + 10, 'message': message, 'raw_error': raw_error,
+                 'status': exc.status, 'code': code, 'item_id': item_id, 'engine_name': engine_name,
                  'since': cached['since'] if unchanged else now,
                  'reported': cached['reported'] if unchanged else now,
                  'update_confirmed': code == 'updating' or bool(code == 'checking' and cached and cached.get('update_confirmed')),
                  'reconnecting': bool(reconnecting or (unchanged and cached.get('reconnecting')))}
-        cls._readiness[key] = state
-        if not unchanged or state['reconnecting'] != cached.get('reconnecting', False) or now - state['reported'] >= 900:
+        keep_active = preserve_wait and cached and now < cached['after']
+        recorded = cached if keep_active else state
+        # 진단의 중복 억제와 제출 대기 타이머는 독립적으로 유지한다.
+        reports = cached.get('diagnostic_reports', {}) if unchanged or keep_active else {}
+        signature = (code, exc.status, item_id, engine_name, state['reconnecting'],
+                     hashlib.sha256(raw_error.encode('utf-8', errors='surrogatepass')).digest())
+        last_report = reports.get(signature)
+        recorded['diagnostic_reports'] = reports
+        cls._readiness[key] = recorded
+        if not replayed and (last_report is None or now - last_report >= 900):
             delayed = f' · 대기 {int((now - state["since"]) / 60)}분 경과' if unchanged else ''
-            if unchanged and state['reconnecting'] and now - state['reported'] >= 900:
+            if unchanged and state['reconnecting'] and last_report is not None:
                 message = '업데이트 후 재연결 지연'
-            detail = f'{key} · {message}{delayed} · 10초 후 재확인'
+            origin = f'작업 #{item_id}' if item_id is not None else '워커 단위'
+            if engine_name:
+                origin += f' · 엔진 {engine_name}'
+            status = f' · HTTP {exc.status}' if exc.status is not None else ''
+            detail = f'{key} · {origin} · code={code}{status} · {message}{delayed} · 10초 후 재확인\n{raw_error}'
+            recorded['reported'] = now
+            reports = {identity: when for identity, when in reports.items() if now - when < 900}
+            reports[signature] = now
+            recorded['diagnostic_reports'] = reports
             DownloadActivity.record('원격 워커 대기', detail, level)
             getattr(logger, level)('[RemoteWorker] %s', detail)
-            state['reported'] = now
-        return WorkerError(state['message'], state['status'], state['code'])
+        return cls.cached_wait_error(state)
 
     @classmethod
     def ready(cls, client):
@@ -114,7 +143,7 @@ class RemoteWorker:
         now = time.monotonic()
         cached = cls._readiness.get(key)
         if cached and now < cached['after']:
-            raise WorkerError(cached['message'], cached['status'], cached['code'])
+            raise cls.cached_wait_error(cached)
         lease = 'worker_ready:' + hashlib.sha256(key.encode()).hexdigest()[:24]
         owner = uuid.uuid4().hex
         if not FeederUtil.acquire_runtime_lock(lease, owner, stale_after=10):
@@ -142,7 +171,7 @@ class RemoteWorker:
             raise WorkerError('Feeder 실행 세션이 준비되지 않았습니다.', code='configuration')
         cached = cls._readiness.get(client.endpoint)
         if cached and time.monotonic() < cached['after']:
-            raise WorkerError(cached['message'], cached['status'], cached['code'])
+            raise cls.cached_wait_error(cached)
         if cls._sessions.get(client.endpoint) != session_id:
             cls.synchronize_session(client, session_id, manager)
         health, configuration = cls.ready(client)
@@ -155,7 +184,7 @@ class RemoteWorker:
 
     @classmethod
     def synchronize_session(cls, client, session_id, manager=None):
-        """이전 복사의 종료·정산·경로 복구 후에만 워커 작업 기록을 비운다."""
+        """이전 작업을 인계하고 활성 작업이 모두 끝난 뒤 새 세션을 연다."""
         from .util_upload import UploadUtil
         rows = db.session.query(ModelDownload).filter(ModelDownload.upload_state.isnot(None)).all()
         previous = {}
@@ -174,6 +203,7 @@ class RemoteWorker:
         for endpoint, connection in clients.items():
             if cls._sessions.get(endpoint) == session_id:
                 continue
+            awaiting_result = False
             for item_id in previous.get(endpoint, []):
                 item = db.session.get(ModelDownload, item_id)
                 state = dict(item.upload_state or {})
@@ -188,8 +218,11 @@ class RemoteWorker:
                         not payload.get('source') or not payload.get('destination') or
                         job.get('source') != payload['source'] or job.get('destination') != payload['destination']):
                     raise WorkerError('이전 작업의 ID·전송 경로가 저장한 요청과 일치하지 않습니다.', code='configuration')
+                if job:
+                    cls._validate_job(remote, job)
                 if job and job.get('status') in ('queued', 'running'):
-                    job = cls.cancel_snapshot(state)
+                    awaiting_result = True
+                    continue
                 if job is None:
                     payload = remote.get('payload') or {}
                     job = dict(payload, job_id=remote['job_id'], status='cancelled', chargeable_bytes=None, _missing=True)
@@ -199,6 +232,8 @@ class RemoteWorker:
                     target = db.session.get(ModelDownload, item_id)
                     UploadUtil.settle_usage(target, manager, job.get('chargeable_bytes'))
                     target.upload_state = dict(target.upload_state or {}, worker=cls.settled_worker(remote, job))
+                    if UploadUtil.transfer_stopped(item_id):
+                        target.error_message = '사용자 전송 중단 · 파일 보존, 수동 재시도 가능'
                     db.session.commit()
                     cls.acknowledge(dict(target.upload_state or {}))
                     continue
@@ -221,7 +256,7 @@ class RemoteWorker:
                 else:
                     raise WorkerError('이전 원격 작업의 종료를 확인하지 못했습니다.', code='unavailable')
                 db.session.remove()
-            # 상태 필터의 목록은 취소 시 줄어드므로 먼저 모든 페이지를 모은다.
+            # DB에 연결되지 않은 이전 실행도 종료 전에는 세션을 초기화하지 않는다.
             active = {}
             for status in ('queued', 'running'):
                 offset = 0
@@ -236,11 +271,11 @@ class RemoteWorker:
                     if len(jobs) < 100:
                         break
                     offset += len(jobs)
-            for job_id in active:
-                cls.cancel_snapshot({'worker': {'endpoint': endpoint, 'job_id': job_id}})
+            if active or awaiting_result:
+                raise WorkerError('이전 세션의 원격 전송이 진행 중입니다. 종료 결과 인계 후 새 작업을 등록합니다.', code='checking')
             pending.append((endpoint, connection))
         for endpoint, connection in pending:
-            # 이전 실행 취소를 먼저 끝내어 자동 업데이트의 draining을 해제한다.
+            # 실행 중인 작업을 유지한 채 세션 전환을 기다린다.
             cls.ready(connection)
             result = connection.reset_session(session_id)
             if not isinstance(result, dict) or result.get('session_id') != session_id:
@@ -335,7 +370,13 @@ class RemoteWorker:
         from .util_download import DownloadUtil
         from .util_block import DownloadBlock
         from .util_upload import UploadUtil
-        if not UploadUtil.resolve_ad_source(item):
+        if not DownloadUtil.ensure_pikpak_source(item):
+            raise WorkerError(item.error_message, code='configuration')
+        error = DownloadUtil.prepare_cd2_source(item)
+        if error:
+            raise WorkerError(error, code='configuration')
+        direct_engine = DownloadUtil.direct_url_engine(item)
+        if not direct_engine and not UploadUtil.resolve_ad_source(item):
             raise WorkerError('AllDebrid 원본 경로 확인 대기', code='unavailable')
         profile = FeederUtil.get_item_profile(item) or {}
         dest = FeederUtil.refresh_transfer_destination(item, profile)
@@ -362,15 +403,12 @@ class RemoteWorker:
         if not re.fullmatch(r'[A-Za-z0-9_-]+', remote) or not re.fullmatch(r'[A-Za-z0-9_-]+', drive):
             raise WorkerError('원격 서버와 로컬에 동일한 Drive 리모트명과 목적지 드라이브 ID가 필요합니다.')
         source = item.local_path or ''
-        if not re.fullmatch(r'[A-Za-z0-9_-]+:.+', source) or source.startswith('/'):
+        if direct_engine and not source.startswith('cd2:/'):
+            source = DownloadUtil.direct_source_key(direct_engine, item)
+        if not direct_engine and (not re.fullmatch(r'[A-Za-z0-9_-]+:.+', source) or source.startswith('/')):
             if not source.startswith('cd2:/'):
                 raise WorkerError('원격 워커에는 Rclone 리모트 또는 CD2 직접 전송 소스가 필요합니다. 로컬 스테이징 파일을 보존하고 목적지 복구 또는 처음부터 다시 받기를 실행해주세요.')
-        source_kind = 'remote'
-        if source.startswith('cd2:/'):
-            engine = DownloadUtil.create_engine(FeederUtil.get_downloader_by_name(item.current_engine_name) or {})
-            if not engine or not hasattr(engine, 'direct_worker_enabled') or not engine.direct_worker_enabled('remote_worker'):
-                raise WorkerError('CD2 직접 URL 전송 설정이 꺼져 있습니다.')
-            source_kind = 'url_files'
+        source_kind = 'url_files' if direct_engine else 'remote'
         incoming = cls._relative(dest.get('upload_path'))
         final = cls._relative(dest.get('complete_path'))
         if incoming == final or incoming.startswith(final + '/') or final.startswith(incoming + '/'):
@@ -434,20 +472,13 @@ class RemoteWorker:
     @classmethod
     def submission_payload(cls, item, payload):
         from .util_upload import UploadUtil
+        if payload.get('source_kind', 'remote') == 'url_files':
+            # 대기열에는 논리 소스만 전달하고 URL은 running 소스 요청에 응답한다.
+            return {key: value for key, value in payload.items() if key != 'source_files'}
         is_ad = (FeederUtil.get_downloader_by_name(item.current_engine_name) or {}).get('engine_type') == 'alldebrid'
         if is_ad and (not UploadUtil.resolve_ad_source(item, update=False) or payload.get('source') != item.local_path):
             raise WorkerError('신규 제출 소스 확인 대기: 기존 체크포인트를 보존합니다.', code='unavailable')
-        if payload.get('source_kind', 'remote') != 'url_files':
-            return payload
-        from .util_download import DownloadUtil
-        engine = DownloadUtil.create_engine(FeederUtil.get_downloader_by_name(item.current_engine_name) or {})
-        try:
-            if not engine or not engine.direct_worker_enabled('remote_worker'):
-                raise RuntimeError()
-            files = engine.direct_files(payload['source'])
-        except Exception:
-            raise WorkerError('CD2 직접 다운로드 URL 발급 실패: 직접 URL 지원 및 엔진 연결 상태를 확인해주세요.', code='source') from None
-        return dict(payload, source_files=[{k: entry[k] for k in ('relative_path', 'size', 'url', 'headers')} for entry in files])
+        return payload
 
     @classmethod
     def cancel_snapshot(cls, state, timeout=15):
@@ -528,12 +559,41 @@ class RemoteWorker:
     def _progress(item_id, job):
         data = job.get('progress') or {}
         speed = max(0, float(data.get('speed_bytes_per_sec') or 0))
+        transfer_details = {}
+        if (job.get('status') == 'running' and not job.get('cancel_requested')
+                and not job.get('source_required') and not job.get('source_rclone_fallback')):
+            source_kind = job.get('source_kind')
+            fallback = job.get('rclone_fallback_status')
+            if source_kind == 'remote' or (source_kind == 'url_files' and fallback == 'started'):
+                transfer_details['transfer_source_type'] = 'rclone_remote'
+            elif source_kind == 'url_files' and 'rclone_fallback_status' in job and fallback is None:
+                transfer_details['transfer_source_type'] = 'http_url'
         FeederUtil.report_rclone_progress(item_id, {
             'progress': float(data.get('percent') or 0),
             'speed_str': FeederUtil.format_bytes(speed) + '/s', 'download_speed': speed,
             'downloaded_bytes': max(0, int(data.get('bytes_transferred') or 0)),
             'total_bytes': max(0, int(data.get('total_bytes') or 0)),
-            'eta': str(data.get('eta_seconds') or ''), 'worker_status': job.get('status')})
+            'eta': str(data.get('eta_seconds') or ''), 'worker_status': job.get('status'),
+            **transfer_details})
+
+    @staticmethod
+    def _report_rclone_fallback(item_id, remote, job):
+        from .util_download import DownloadUtil
+        stage = job.get('rclone_fallback_status')
+        seen = remote.get('rclone_fallback_status')
+        if (not stage or stage not in HTTP_FALLBACK_MESSAGES or stage == seen or
+                seen in ('completed', 'failed', 'skipped')):
+            return
+        item = db.session.get(ModelDownload, item_id)
+        state = dict(item.upload_state or {}) if item else {}
+        if (state.get('worker') or {}).get('job_id') != remote['job_id']:
+            return
+        remote['rclone_fallback_status'] = stage
+        item.upload_state = dict(state, worker=dict(state['worker'], rclone_fallback_status=stage))
+        db.session.commit()
+        if not seen and stage in ('completed', 'failed'):
+            DownloadUtil.report_direct_url_fallback(item_id, 'started')
+        DownloadUtil.report_direct_url_fallback(item_id, stage)
 
     @classmethod
     def _complete_copy(cls, item_id, state, job, manager):
@@ -546,7 +606,7 @@ class RemoteWorker:
                 job.get('destination') != payload.get('destination') or job.get('status') != 'completed'):
             raise WorkerError('이전 복사 완료 결과의 작업 ID·전송 경로가 일치하지 않습니다.', code='configuration')
         target = db.session.get(ModelDownload, item_id)
-        if not target or target.status in ('blocked', 'cancelled', 'failed'):
+        if not target or target.status in ('blocked', 'cancelled', 'failed') or UploadUtil.transfer_stopped(item_id):
             return False
         state = dict(target.upload_state or state)
         state['worker'] = cls.settled_worker(remote, job)
@@ -573,7 +633,7 @@ class RemoteWorker:
                 job.get('destination') != payload.get('destination')):
             raise WorkerError('이전 원격 작업의 종료 상태 또는 전송 경로를 확인하지 못했습니다.', code='configuration')
         target = db.session.get(ModelDownload, item_id)
-        if not target or target.status not in ('uploading', 'pending_upload'):
+        if not target or target.status not in ('uploading', 'pending_upload') or UploadUtil.transfer_stopped(item_id):
             return
         # 중단된 이전 시도를 먼저 정산한 뒤 다음 시도는 새 예약/작업 ID를 사용한다.
         UploadUtil.settle_usage(target, manager, job.get('chargeable_bytes'))
@@ -638,22 +698,27 @@ class RemoteWorker:
     def execute(cls, item, manager, reconcile=False):
         from .util_upload import UploadUtil
         from .util_block import DownloadBlock
+        if UploadUtil.transfer_stopped(item.id):
+            return False
         if item.status == 'completed':
             return True
         if FeederUtil.item_engine_disabled(item):
             return False
         item_id, hub, held_account = item.id, None, None
+        engine_name = item.current_engine_name
+        error_origin = (item_id, engine_name)
         keep_progress = False
         try:
             state = dict(item.upload_state or {})
-            if reconcile and (not item.remote_submission() or state.get('restart_recopy') or
-                              state.get('cleanup_pending') or (state.get('worker') or {}).get('recovery_required')):
+            if reconcile and (not item.remote_submission() or state.get('cleanup_pending')):
                 return None
             if (state.get('restart_recopy') or (state.get('worker') or {}).get('recovery_required')) and state.get('worker') and state.get('phase') == 'copying':
-                # FF 재시작 이전 작업을 계속 전송하지 않는다. 원격 종료 확인 뒤 새 설정으로 재접수한다.
+                # 재시작 표식만으로 살아 있는 이전 작업을 취소하지 않는다.
                 remote = state['worker']
                 client = cls.client(remote['endpoint'])
                 job = client.job(remote['job_id'])
+                if UploadUtil.transfer_stopped(item_id):
+                    return False
                 if FeederUtil.item_engine_disabled(db.session.get(ModelDownload, item_id)):
                     return False
                 if job is None:
@@ -665,18 +730,23 @@ class RemoteWorker:
                     cls._restart_incomplete_copy(item_id, manager, state,
                         dict(payload, job_id=remote['job_id'], status='cancelled', chargeable_bytes=None, _missing=True))
                     return False
+                cls._validate_job(remote, job)
+                cls._report_rclone_fallback(item_id, remote, job)
                 if job.get('status') in ('running', 'queued'):
-                    cls.cancel_snapshot(state)
-                    job = client.job(remote['job_id'])
-                if not job or job.get('status') not in ('completed', 'failed', 'cancelled'):
+                    state.pop('restart_recopy', None)
+                    state['worker'] = dict(remote)
+                    state['worker'].pop('recovery_required', None)
+                    item.upload_state = state
+                    db.session.commit()
+                elif job.get('status') not in ('completed', 'failed', 'cancelled'):
                     raise WorkerError('이전 원격 작업의 종료를 확인하지 못했습니다.', code='unavailable')
-                if job['status'] != 'completed':
+                elif job['status'] != 'completed':
                     cls._restart_incomplete_copy(item_id, manager, state, job)
                     return False
-                # 원격 복사가 실제 완료됐다면 새 복사 대신 기존 체크포인트로 최종 이동한다.
-                if not cls._complete_copy(item_id, state, job, manager):
-                    return False
-                return UploadUtil.resume_upload(item_id, manager)
+                else:
+                    if not cls._complete_copy(item_id, state, job, manager):
+                        return False
+                    return UploadUtil.resume_upload(item_id, manager)
             if state.get('cleanup_pending'):
                 return False
             if state.get('worker') and state.get('phase') in ('uploaded', 'shared_incoming', 'moved'):
@@ -686,9 +756,11 @@ class RemoteWorker:
                 client = cls.client((state.get('worker') or {}).get('endpoint'))
                 if not state.get('worker'):
                     if FeederUtil.is_download_paused() or DownloadBlock.stopped(item_id): return False
+                    error_origin = ()
                     health, configuration = cls.submission_ready(client, manager)
                     if tuple(int(n) for n in health.get('version', '0').split('.')[:3]) < (0, 9, 0):
                         raise WorkerError('오류 분류와 파일 단위 사용량 정산에는 원격 워커 0.9.0 이상이 필요합니다.', code='configuration')
+                    error_origin = (item_id, engine_name)
                     target = db.session.get(ModelDownload, item_id)
                     if not target or DownloadBlock.stopped(item_id) or FeederUtil.item_engine_disabled(target): return False
                     profile = FeederUtil.get_item_profile(target)
@@ -714,7 +786,7 @@ class RemoteWorker:
                 try:
                     job = client.job(remote['job_id'])
                 except WorkerError as exc:
-                    raise cls.wait_for_worker(client, exc) from None
+                    raise cls.wait_for_worker(client, exc, item_id, engine_name) from None
                 if job is None:
                     if remote.get('settled'):
                         raise WorkerError('종료된 원격 작업의 결과를 찾지 못했습니다. 항목의 재시도를 실행해주세요.', code='job')
@@ -722,13 +794,15 @@ class RemoteWorker:
                         if cls.pending_job(item_id, remote) is None:
                             current = db.session.get(ModelDownload, item_id)
                             return bool(current and current.status == 'completed')
-                        raise cls.wait_for_worker(client, WorkerError('기존 원격 작업의 접수 여부 확인 대기', 404, 'missing_job'), item_id)
+                        raise cls.wait_for_worker(client, WorkerError('기존 원격 작업의 접수 여부 확인 대기', 404, 'missing_job'), item_id, engine_name)
                     if FeederUtil.is_download_paused():
                         return cls.defer(item_id, '중단 예약으로 원격 작업의 신규 등록을 보류합니다.')
                     if DownloadBlock.stopped(item_id):
                         cls.cancel_snapshot(state)
                         return False
+                    error_origin = ()
                     health, configuration = cls.submission_ready(client, manager)
+                    error_origin = (item_id, engine_name)
                     # 서명 URL과 헤더는 제출할 때만 메모리에 만들고 체크포인트에는 넣지 않는다.
                     target = db.session.get(ModelDownload, item_id)
                     if FeederUtil.item_engine_disabled(target):
@@ -749,12 +823,15 @@ class RemoteWorker:
                             state['worker'] = remote
                             target.upload_state = dict(state)
                             db.session.commit()
-                        cls.wait_for_worker(client, exc)
+                        cls.wait_for_worker(client, exc, item_id, engine_name)
+                        exc.worker_wait_recorded = True
                         raise
                 cls._validate_job(remote, job)
                 remote = dict(remote, submission='accepted')
                 state['worker'] = remote
                 target = db.session.get(ModelDownload, item_id)
+                if UploadUtil.transfer_stopped(item_id):
+                    return False
                 if (not target or target.status not in ('pending_upload', 'uploading') or DownloadBlock.stopped(item_id) or
                         (target.upload_state or {}).get('worker', {}).get('settled') or
                         (target.upload_state or {}).get('worker', {}).get('job_id') != remote['job_id']):
@@ -769,6 +846,8 @@ class RemoteWorker:
                 hub = WorkerEvents.acquire(client)
                 generation = hub.generation
             while True:
+                if UploadUtil.transfer_stopped(item_id):
+                    return False
                 if FeederUtil.item_engine_disabled(db.session.get(ModelDownload, item_id)):
                     return False
                 if DownloadBlock.stopped(item_id):
@@ -783,11 +862,45 @@ class RemoteWorker:
                     if cls.pending_job(item_id, remote) is None:
                         current = db.session.get(ModelDownload, item_id)
                         return bool(current and current.status == 'completed')
-                    raise cls.wait_for_worker(client, WorkerError('기존 원격 작업의 접수 여부 확인 대기', 404, 'missing_job'), item_id)
+                    raise cls.wait_for_worker(client, WorkerError('기존 원격 작업의 접수 여부 확인 대기', 404, 'missing_job'), item_id, engine_name)
                 cls._validate_job(remote, job)
+                if UploadUtil.transfer_stopped(item_id):
+                    return False
                 cls._progress(item_id, job)
+                cls._report_rclone_fallback(item_id, remote, job)
+                if job.get('source_required'):
+                    target = db.session.get(ModelDownload, item_id)
+                    if (not target or DownloadBlock.stopped(item_id) or
+                            (target.upload_state or {}).get('worker', {}).get('job_id') != remote['job_id']):
+                        return False
+                    from .util_download import DownloadUtil
+                    engine = DownloadUtil.direct_url_engine(target)
+                    allow_fallback = DownloadUtil.direct_url_fallback_enabled(engine)
+                    if job.get('source_rclone_fallback'):
+                        same_source = allow_fallback and DownloadUtil.direct_source_key(engine, target) == job['source']
+                        source = DownloadUtil.direct_url_fallback_source(engine, target) if same_source else None
+                        source_reply = {'fallback_source': source}
+                    else:
+                        try:
+                            files = DownloadUtil.direct_url_files(engine, target, job.get('source_relative_paths'))
+                        except Exception as exc:
+                            detail = DownloadUtil.log_engine_error(engine, '직접 URL 발급', redact_url_error(str(exc)))
+                            source_reply = {'error_message': detail}
+                        else:
+                            source_reply = {'source_files': files}
+                        if allow_fallback and 'rclone_fallback_status' in job:
+                            source_reply['allow_rclone_fallback'] = True
+                    if UploadUtil.transfer_stopped(item_id) or DownloadBlock.stopped(item_id):
+                        return False
+                    if job.get('source_rclone_fallback') and FeederUtil.item_engine_disabled(target):
+                        source_reply['fallback_source'] = None
+                    job = client.source(remote['job_id'], remote['payload']['session_id'], **source_reply)
+                    cls._validate_job(remote, job)
+                    cls._report_rclone_fallback(item_id, remote, job)
                 status = job.get('status')
                 if status in ('completed', 'failed', 'cancelled'):
+                    if UploadUtil.transfer_stopped(item_id):
+                        return False
                     target = db.session.get(ModelDownload, item_id)
                     if (not target or DownloadBlock.stopped(item_id) or target.status != 'uploading' or
                             (target.upload_state or {}).get('worker', {}).get('job_id') != remote['job_id']): return False
@@ -810,14 +923,13 @@ class RemoteWorker:
                         if interrupted:
                             cls._restart_incomplete_copy(item_id, manager, state, job)
                             return False
-                        details = [redact_log(line, (P.ModelSetting.get('download_worker_token'),))
-                                   for line in str(job.get('error_message') or '상세 오류 없음').splitlines()[-9:]]
+                        detail = str(job.get('error_message') or '')
                         message = f"원격 전송 실패 (종료 코드: {job.get('rclone_exit_code')})"
-                        target.error_message = message + '\n' + '\n'.join(details)
-                        logger.error('[RemoteWorker] 작업 %s: %s', item_id, target.error_message)
+                        target.error_message = message + ('\n' + detail if detail else '')
+                        logger.error('[RemoteWorker] 작업 %s: %s\n%s', item_id, message, detail)
                         DownloadActivity.record('원격 전송 오류', f'작업 {item_id} · {message}', 'error')
-                        for line in details:
-                            DownloadActivity.record('원격 전송 오류', f'작업 {item_id} · {line}', 'error')
+                        if detail:
+                            DownloadActivity.record('원격 전송 오류', detail, 'error')
                         failure = target.error_message
                         db.session.commit()
                         outcome = UploadUtil.transfer_failed(item_id, failure, manager, job.get('chargeable_bytes'),
@@ -841,13 +953,15 @@ class RemoteWorker:
                 generation = hub.wait(generation)
         except Exception as exc:
             db.session.rollback()
+            if UploadUtil.transfer_stopped(item_id):
+                return False
             if FeederUtil.item_engine_disabled(db.session.get(ModelDownload, item_id)):
                 return False
             if isinstance(exc, WorkerError) and exc.code in ('updating', 'checking', 'full', 'unavailable',
                     'invalid_response', 'auth', 'configuration', 'update_failed', 'missing_job') and 'client' in locals():
                 cached = cls._readiness.get(client.endpoint)
-                if not cached or time.monotonic() >= cached['after']:
-                    cls.wait_for_worker(client, exc)
+                if not getattr(exc, 'worker_wait_recorded', False) or not cached or time.monotonic() >= cached['after']:
+                    cls.wait_for_worker(client, exc, *error_origin, preserve_wait=True)
                 current = db.session.get(ModelDownload, item_id)
                 expected = state.get('worker') or {}
                 current_remote = ((current.upload_state or {}).get('worker') or {}) if current else {}
@@ -870,13 +984,25 @@ class RemoteWorker:
                         current.error_message = prefix + ' · ' + reason + ' · 상태 확인 대기'
                     else:
                         current.error_message = reason + ' · 다음 실행에서 재확인'
+                    origin_id = getattr(exc, 'wait_item_id', None)
+                    if origin_id is not None and origin_id != item_id:
+                        current.error_message += f' · 작업 #{origin_id} 워커 오류'
+                    current.error_message += '\n' + str(exc)
                     db.session.commit()
                 return None
-            message = str(exc) if isinstance(exc, WorkerError) else '원격 작업 처리 오류: 기존 작업 ID를 보존하고 재확인합니다.'
-            logger.debug('[RemoteWorker] 작업 %s 일시 대기: %s', item_id, message)
+            message = (str(exc) if isinstance(exc, WorkerError) else
+                       f'원격 작업 처리 오류: 기존 작업 ID를 보존하고 재확인합니다.\n{type(exc).__name__}: {exc}')
+            origin = f'작업 #{item_id}' + (f' · 엔진 {engine_name}' if engine_name else '')
+            if 'client' in locals():
+                origin = f'{client.endpoint} · {origin}'
+            if isinstance(exc, WorkerError):
+                origin += f' · code={exc.code}'
+                if exc.status is not None:
+                    origin += f' · HTTP {exc.status}'
+            logger.debug('[RemoteWorker] %s 일시 대기\n%s', origin, message)
             current = db.session.get(ModelDownload, item_id)
             if current and current.error_message != message and not (isinstance(exc, WorkerError) and exc.code in ('updating', 'checking')):
-                DownloadActivity.record('원격 워커 일시 대기', f'작업 #{item_id} · {message}', 'warning')
+                DownloadActivity.record('원격 워커 일시 대기', f'{origin}\n{message}', 'warning')
             return cls.defer(item_id, message)
         finally:
             if hub: hub.release()

@@ -8,7 +8,7 @@ from sqlalchemy import event, select, or_, func
 from .setup import *
 from .model_download import ModelDownload, ModelDownloadBlock
 from .util_base import FeederUtil
-from .worker.rclone_logging import redact_log
+
 
 
 class DownloadBlock:
@@ -189,7 +189,7 @@ class DownloadBlock:
             success, output = UploadUtil.run_rclone(cmd, '항목 임시 파일 정리', execution_timeout=60)
             if not success and not any(text in output.lower() for text in
                     ('directory not found', 'object not found', "doesn't exist")):
-                raise RuntimeError('원격 임시 파일 정리 실패: ' + (redact_log(output)[:200] or '응답을 확인하지 못했습니다.'))
+                raise RuntimeError('원격 임시 파일 정리 실패: ' + (str(output) or '응답을 확인하지 못했습니다.'))
 
     @classmethod
     def cleanup(cls, key):
@@ -242,7 +242,7 @@ class DownloadBlock:
                 snapshot['pending'] = False
                 snapshot.pop('error', None)
             except Exception as exc:
-                snapshot['error'] = str(exc)[:300]
+                snapshot['error'] = str(exc)
                 errors.append(f'{item_id}: {snapshot["error"]}')
             item = db.session.get(ModelDownload, item_id)
             if item and item.status == 'blocked':

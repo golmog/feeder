@@ -133,7 +133,7 @@ class CrawlUtil:
             try:
                 cleanup()
             except Exception as exc:
-                logger.warning('[CrawlUtil] 실행 자원 정리 실패: %s', cls._safe_network_log(exc))
+                logger.warning('[CrawlUtil] 실행 자원 정리 실패: %s', str(exc))
         key = (os.getpid(), getattr(cls._fs_scope, 'owner', None))
         if cls._selenium_driver is not None:
             cls._cleanup_failures.append({'owner': key, 'kind': 'selenium',
@@ -335,17 +335,6 @@ class CrawlUtil:
         with cls._fs_lock_guard:
             return cls._fs_locks.setdefault(host, threading.RLock())
 
-    @staticmethod
-    def _safe_network_log(value):
-        text = str(value)
-        markup = re.search(r'(?i)<(?:!doctype\b|/?[a-z][a-z0-9]*\b[^>]*>)', text)
-        if markup:
-            text = text[:markup.start()] + '[HTML 숨김]'
-        text = re.sub(r'(?i)\b(?:https?|socks[45]h?)://[^\s<>\"\']+', '[URL 숨김]', text)
-        text = re.sub(r'''(?i)["']?\b(?:set-cookie|cookies?|authorization)["']?\s*[:=]\s*[^\r\n]+''', '[인증 정보 숨김]', text)
-        text = re.sub(r'(?i)\b(?:Bearer|Basic)\s+[^\s,;]+', '[인증 정보 숨김]', text)
-        return re.sub(r'(?i)\b(password|passwd|token|api[_-]?key|cf_clearance)\s*[:=]\s*[^\s,;]+',
-                      r'\1=[인증 정보 숨김]', text).replace('\n', ' ')[:300]
 
     @classmethod
     def _clear_network_state(cls, host):
@@ -389,12 +378,13 @@ class CrawlUtil:
             if missing_ok and absent and response.status_code in (200, 400, 404, 500):
                 return {}
             if response.status_code != 200 or data.get('status') != 'ok':
-                logger.warning('[CrawlUtil] FlareSolverr %s 실패 (HTTP %s): %s',
-                               payload['cmd'], response.status_code, cls._safe_network_log(message))
+                logger.warning('[CrawlUtil] FlareSolverr %s 실패 (HTTP %s): %s\n%s',
+                               payload['cmd'], response.status_code, message, response.text)
                 return None
             return data
         except Exception as exc:
-            logger.warning('[CrawlUtil] FlareSolverr %s 통신/응답 오류: %s', payload['cmd'], cls._safe_network_log(exc))
+            logger.warning('[CrawlUtil] FlareSolverr %s 통신/응답 오류: %s\n%s',
+                           payload['cmd'], exc, response.text if 'response' in locals() else '')
             return None
 
     @classmethod
@@ -533,16 +523,16 @@ class CrawlUtil:
         """API 응답·해결 메시지·반환 본문을 함께 확인하고 쿠키 유무와 별도로 판정한다."""
         try:
             data = response.json()
-        except ValueError:
-            logger.warning(f'[CrawlUtil] [{host}] FlareSolverr 응답 형식 오류 (API HTTP {response.status_code}, JSON 아님)')
+        except ValueError as exc:
+            logger.warning('[CrawlUtil] [%s] FlareSolverr 응답 형식 오류 (HTTP %s): %s\n%s', host, response.status_code, exc, response.text)
             return None
         if not isinstance(data, dict):
-            logger.warning(f'[CrawlUtil] [{host}] FlareSolverr 응답 형식 오류 (API HTTP {response.status_code})')
+            logger.warning('[CrawlUtil] [%s] FlareSolverr 응답 형식 오류 (HTTP %s)\n%s', host, response.status_code, response.text)
             return None
-        message = cls._safe_network_log(data.get('message') or '')
+        message = str(data.get('message') or '')
         if response.status_code != 200 or data.get('status') != 'ok':
-            api_status = 'error' if data.get('status') == 'error' else 'invalid'
-            logger.warning(f'[CrawlUtil] [{host}] FlareSolverr 처리 실패 (API HTTP {response.status_code}, status={api_status}): {message or "원인 메시지 없음"}')
+            logger.warning('[CrawlUtil] [%s] FlareSolverr 처리 실패 (HTTP %s, status=%s): %s\n%s',
+                           host, response.status_code, data.get('status'), message, response.text)
             return None
         solution = data.get('solution')
         if not isinstance(solution, dict):
@@ -758,7 +748,7 @@ class CrawlUtil:
                         logger.debug(f"[CrawlUtil] curl_cffi 응답 코드: {res.status_code} ({host})")
 
                 except Exception as e:
-                    err_msg = cls._safe_network_log(e)
+                    err_msg = str(e)
                     logger.debug(f"[CrawlUtil] curl_cffi 요청 실패 ({proxy_display} / {host}): {err_msg}")
 
             if not (use_fs and cffi_failed):
@@ -777,7 +767,7 @@ class CrawlUtil:
                         return res.text
                     http_failure = 'FS_PROXY_OR_TARGET_ERROR' if res.status_code in (403, 429, 503) else 'HTTP_RESPONSE_UNAVAILABLE'
                 except Exception as e:
-                    logger.debug(f"[CrawlUtil] requests 폴백 실패 ({proxy_display} / {host}): {cls._safe_network_log(e)}")
+                    logger.debug(f"[CrawlUtil] requests 폴백 실패 ({proxy_display} / {host}): {str(e)}")
 
             if use_fs:
                 cls._clear_network_state(host)
@@ -885,7 +875,7 @@ class CrawlUtil:
                         budget.update(blocked=True, reason='FS_SESSION_UNCERTAIN')
                         return None, None
                     if attempt == 0:
-                        logger.warning('[CrawlUtil] [%s] FlareSolverr 세션 오류 감지: %s', host, cls._safe_network_log(message))
+                        logger.warning('[CrawlUtil] [%s] FlareSolverr 세션 오류 감지: %s', host, str(message))
                     if not cls._replace_fs_session(fs_url, host, proxies, budget):
                         return None, None
                     logger.info('[CrawlUtil] [%s] FlareSolverr 세션 복구 후 요청 재시도', host)
@@ -913,7 +903,7 @@ class CrawlUtil:
             except Exception as exc:
                 cls._fs_sessions[key]['state'] = 'unknown'
                 budget.update(blocked=True, reason='FS_SESSION_UNCERTAIN')
-                logger.warning('[CrawlUtil] [%s] FS_SESSION_UNCERTAIN · FlareSolverr 통신/응답 실패: %s', host, cls._safe_network_log(exc))
+                logger.warning('[CrawlUtil] [%s] FS_SESSION_UNCERTAIN · FlareSolverr 통신/응답 실패: %s', host, str(exc))
                 return None, None
         return None, None
 
@@ -987,7 +977,7 @@ class CrawlUtil:
                     cls._fs_scope.clearance_proxy = (host, dict(proxies or {}))
                     return sol_cookies, user_agent, True
             except Exception as e:
-                logger.warning(f"[CrawlUtil] [{host}] FlareSolverr 통신 실패: {cls._safe_network_log(e)}")
+                logger.warning(f"[CrawlUtil] [{host}] FlareSolverr 통신 실패: {str(e)}")
 
             if attempt < total_tries:
                 cls._retry_fs_proxy(host, scheduler_instance, attempt, total_tries, cls._fs_scope.request['reason'])
@@ -1175,7 +1165,7 @@ class CrawlUtil:
                     driver.quit()
                 except Exception:
                     logger.warning('[CrawlUtil] 초기화에 실패한 Selenium 브라우저 종료 미확인 · 원격 서비스 상태를 확인해주세요.')
-            logger.error(f"[CrawlUtil] Remote Selenium 연결 실패: {cls._safe_network_log(e)}")
+            logger.error(f"[CrawlUtil] Remote Selenium 연결 실패: {str(e)}")
             return None
 
         cls._selenium_driver = driver
@@ -1290,12 +1280,12 @@ class CrawlUtil:
                             try:
                                 WebDriverWait(driver, selenium_timeout).until(EC.presence_of_element_located((By.XPATH, effective_wait_tag)))
                             except Exception as retry_wait_ex:
-                                logger.warning(f"[CrawlUtil] 세션 재초기화 후 태그 대기 타임아웃 ({effective_wait_tag}): {cls._safe_network_log(retry_wait_ex)}")
+                                logger.warning(f"[CrawlUtil] 세션 재초기화 후 태그 대기 타임아웃 ({effective_wait_tag}): {str(retry_wait_ex)}")
                                 return None
                         else:
                             return None
                     else:
-                        logger.warning(f"[CrawlUtil] 태그 대기 타임아웃 ({effective_wait_tag}): {cls._safe_network_log(wait_ex)}")
+                        logger.warning(f"[CrawlUtil] 태그 대기 타임아웃 ({effective_wait_tag}): {str(wait_ex)}")
                         return None
 
             if not driver:
@@ -1308,10 +1298,10 @@ class CrawlUtil:
                 host = urlparse(url).hostname or ''
                 cls._store_solution(host, {'cookies': driver.get_cookies()}, url)
             except Exception as exc:
-                logger.debug('[CrawlUtil] 브라우저 쿠키 상태 조회 미확인: %s', cls._safe_network_log(exc))
+                logger.debug('[CrawlUtil] 브라우저 쿠키 상태 조회 미확인: %s', str(exc))
             return source
         except Exception as e:
-            logger.error(f"[CrawlUtil] Remote Selenium 로딩 에러 ({url}): {cls._safe_network_log(e)}")
+            logger.error(f"[CrawlUtil] Remote Selenium 로딩 에러 ({url}): {str(e)}")
             cls.close_selenium_driver()
             return None
 

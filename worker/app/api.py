@@ -130,6 +130,28 @@ def acknowledge_job(job_id):
     return jsonify(result)
 
 
+@api.post('/jobs/<job_id>/source')
+def supply_source(job_id):
+    try:
+        payload = request.get_json(silent=True)
+        if (not isinstance(payload, dict) or set(payload) - {'allow_rclone_fallback'} not in
+                ({'session_id', 'source_files'}, {'session_id', 'error_message'}, {'session_id', 'fallback_source'}) or
+                type(payload.get('allow_rclone_fallback', False)) is not bool):
+            raise ValueError('현재 세션과 요청한 소스 파일 또는 발급 오류를 지정해주세요.')
+        source = payload.get('fallback_source')
+        if source is not None and (not isinstance(source, str) or len(source) > 4096):
+            raise ValueError('폴백 Rclone 원본 경로는 최대 4096자까지 지정할 수 있습니다.')
+        result = current_app.extensions['worker_jobs'].supply_source(job_id, **payload)
+    except ConflictError as exc:
+        return jsonify(error={'code': 'conflict', 'message': str(exc)}), 409
+    except (ValueError, TypeError, AttributeError) as exc:
+        return jsonify(error={'code': 'invalid_request', 'message': str(exc)}), 400
+    if result is None:
+        abort(404)
+    current_app.extensions['worker_runner'].notify()
+    return jsonify(result)
+
+
 @api.get('/jobs')
 def list_jobs():
     status = request.args.get('status') or None

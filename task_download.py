@@ -23,7 +23,7 @@ from .util_file_dedup import FileDedup
 from .util_upload import UploadUtil
 from .util_remote_worker import RemoteWorker
 from .remote_worker_client import WorkerError
-from .worker.rclone_logging import redact_log
+
 from .util_download_activity import DownloadActivity
 
 
@@ -40,6 +40,16 @@ class TaskDownloadBase:
 
         delivery_info = getattr(self.request, 'delivery_info', {}) or {}
         is_redelivered = delivery_info.get('redelivered') or getattr(self.request, 'redelivered', False)
+
+        if len(args) == 2 and args[0] == 'cd2_completed_batch':
+            from .task_cd2_completed_batch import CD2CompletedBatch
+            CD2CompletedBatch.run(args[1])
+            return
+
+        if len(args) == 2 and args[0] == 'engine_sync':
+            from .task_engine_sync import EngineSyncJob
+            EngineSyncJob.run(args[1])
+            return
 
         if is_redelivered:
             logger.warning(f"[DownloadTask] [{job_type}] 이전 세션 비정상 종료로 재전송된 고아 태스크 실행 취소")
@@ -72,12 +82,31 @@ class TaskDownload:
         context.remaining = TaskDownload._CD2_REGISTRATION_LIMIT
         context.vip_snapshots = {}
         context.vip_initialized = False
+        context.pending_indices = {}
+        context.checked_pending = set()
         try:
             yield
         finally:
             del context.remaining
             del context.vip_snapshots
             del context.vip_initialized
+            del context.pending_indices
+            del context.checked_pending
+
+    @staticmethod
+    def _pending_engine_index(item, engine_name=None):
+        """확정 소유 엔진의 체인 위치 또는 이번 실행의 미등록 후보 위치를 반환한다."""
+        chain = item.priority_chain or []
+        if engine_name:
+            return next((i for i, name in enumerate(chain) if str(name).lower() == str(engine_name).lower()), 0)
+        return getattr(TaskDownload._registration_context, 'pending_indices', {}).get(item.id, 0)
+
+    @staticmethod
+    def _set_pending_engine_index(item, index):
+        indices = getattr(TaskDownload._registration_context, 'pending_indices', None)
+        if indices is not None:
+            indices[item.id] = index
+            TaskDownload._registration_context.checked_pending.discard(item.id)
 
     @staticmethod
     def _init_pikpak_vip_snapshots():
@@ -86,8 +115,16 @@ class TaskDownload:
             return
         TaskDownload._registration_context.vip_initialized = True
         accounts, shared = {}, {}
-        for config in FeederUtil.get_downloaders():
-            if config.get('engine_type') != 'pikpak' or not config.get('enabled', True):
+        downloaders = FeederUtil.get_downloaders()
+        active = TaskDownload.SINGLE_STATUSES + ('local_staging', 'uploading', 'upload_held', 'pending_relay', 'relay_transferring')
+        override_names = TaskDownload._pikpak_override_names(
+            TaskDownload._selected_query(db.session.query(ModelDownload)).filter(
+                ModelDownload.status.in_(active),
+                or_(ModelDownload.status != 'move_failed', ModelDownload.completed_time.is_(None))), downloaders)
+        unavailable = FeederUtil.disabled_engine_names(downloaders) - override_names
+        for config in downloaders:
+            key = str(config.get('name') or '').strip().lower()
+            if config.get('engine_type') != 'pikpak' or key in unavailable:
                 continue
             account = str(config.get('username') or '').strip().lower() or str(config.get('remote_name') or 'pikpak').strip()
             if account not in accounts:
@@ -95,7 +132,8 @@ class TaskDownload:
                 accounts[account] = engine.registration_eligibility(force=True) if engine else {'state': 'unknown'}
                 auth = getattr(engine, '_auth_error', None) if engine else None
                 if accounts[account]['state'] == 'unknown' and auth:
-                    FeederUtil.engine_auth_error(engine, auth[0], 'vip_status')
+                    if FeederUtil.engine_auth_error(engine, auth[0], 'vip_status'):
+                        accounts[account] = dict(accounts[account], auth_failed=True)
             vip = dict(accounts[account])
             vip['expired'] = vip['state'] == 'not_vip' or bool(vip.get('expires_at_utc') and
                 datetime.fromisoformat(vip['expires_at_utc']).timestamp() <= time.time())
@@ -121,134 +159,327 @@ class TaskDownload:
         return query.filter(ModelDownload.id == item_id) if item_id is not None else query
 
     @staticmethod
-    def _enabled_engine_query(query, disabled_names):
-        """LIMIT·수량 집계 전에 공용 판정과 같은 소스 엔진 우선순위로 제외한다."""
-        if not disabled_names:
-            return query
-        source = func.lower(func.coalesce(
+    def _pikpak_override_expr():
+        return func.coalesce(func.lower(func.trim(ModelDownload.upload_state['routing']['pikpak_vip_override'].as_string())), '')
+
+    @staticmethod
+    def _source_engine_expr():
+        return func.lower(func.coalesce(
             func.nullif(func.trim(ModelDownload.current_engine_name), ''),
             func.nullif(func.trim(ModelDownload.upload_state['download_source']['engine_name'].as_string()), ''),
             func.nullif(func.trim(ModelDownload.upload_state['engine_name'].as_string()), ''), ''))
-        return query.filter(~source.in_(disabled_names))
 
     @staticmethod
-    def redownload(item_id):
-        """전송 재개를 건너뛰고 첫 엔진에 새 다운로드를 등록할 상태로 되돌린다."""
-        from .util_block import DownloadBlock
-        owner = 'redownload:' + uuid.uuid4().hex
-        lock_name = f'redownload:{item_id}'
-        db.session.rollback()
-        FeederUtil.init_runtime_locks()
-        if not FeederUtil.acquire_runtime_lock(lock_name, owner, stale_after=21600):
-            return {'ret': 'fail', 'msg': '이 항목은 이미 처음부터 다시 받기를 준비 중입니다.'}
-        prepared = False
+    def _pikpak_auth_failed(name):
+        return getattr(TaskDownload._registration_context, 'vip_snapshots', {}).get(name, {}).get('auth_failed', False)
+
+    @staticmethod
+    def _engine_auth_error(engine, error, operation):
+        failed = FeederUtil.engine_auth_error(engine, error, operation)
+        if failed and getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+            # 수동 비활성 엔진의 인증 오류도 현재 실행의 후속 선발에 반영한다.
+            snapshots = getattr(TaskDownload._registration_context, 'vip_snapshots', {})
+            snapshots.setdefault(engine.name, {'state': 'unknown'})['auth_failed'] = True
+        return failed
+
+    @staticmethod
+    def _engine_enabled(config, override=''):
+        return (FeederUtil.engine_enabled_for_download(config, override) and
+                not TaskDownload._pikpak_auth_failed(config.get('name')))
+
+    @staticmethod
+    def _pikpak_override_names(query, downloaders):
+        disabled = FeederUtil.disabled_engine_names(downloaders)
+        names = [str(cfg['name']).strip().lower() for cfg in downloaders if cfg.get('name')
+                 and str(cfg['name']).strip().lower() in disabled and FeederUtil.can_override_pikpak(cfg)
+                 and not TaskDownload._pikpak_auth_failed(cfg['name'])]
+        if not names:
+            return set()
+        flag = TaskDownload._pikpak_override_expr()
+        for_engine = or_(ModelDownload.status == 'pending', flag == TaskDownload._source_engine_expr())
+        return {name for (name,) in query.with_entities(flag).filter(flag.in_(names), for_engine).distinct().all()}
+
+    @staticmethod
+    def _pikpak_priority():
+        return (TaskDownload._pikpak_override_expr() != '').desc()
+
+    @staticmethod
+    def _enabled_engine_query(query, disabled_names, downloaders=None):
+        """LIMIT·수량 집계 전에 공용 판정과 같은 소스 엔진 우선순위로 제외한다."""
+        if not disabled_names:
+            return query
+        source = TaskDownload._source_engine_expr()
+        configs = FeederUtil.get_downloaders() if downloaders is None else downloaders
+        allowed = [str(cfg['name']).strip().lower() for cfg in configs if cfg.get('name') and FeederUtil.can_override_pikpak(cfg)
+                   and str(cfg['name']).strip().lower() in disabled_names and not TaskDownload._pikpak_auth_failed(cfg['name'])]
+        if not allowed:
+            return query.filter(~source.in_(disabled_names))
+        return query.filter(or_(~source.in_(disabled_names), and_(source.in_(allowed), source == TaskDownload._pikpak_override_expr())))
+
+    @staticmethod
+    def _owns_download_source(item):
+        state = item.upload_state or {}
+        return bool(item.engine_task_id or item.local_path or DownloadUtil.saved_source(item).get('task_id') or
+                    FeederUtil.transfer_destination_locked(item))
+
+    @staticmethod
+    def _probe_download_source(item, engine_name=None, engine=None, queues=None, errors=None, task_id=None):
+        """기존 소유 엔진 하나만 확인한다. 부분 목록은 발견에만 쓰고 부재 증거로 쓰지 않는다."""
+        source = DownloadUtil.saved_source(item)
+        name = engine_name or source.get('engine_name') or item.current_engine_name
+        tid = str(task_id if task_id is not None else source.get('task_id') or item.engine_task_id or '')
+        config = FeederUtil.get_downloader_by_name(name) if name else None
+        if not TaskDownload._engine_enabled(config, FeederUtil.pikpak_override_name(item)):
+            return 'unknown', None, engine, '소유 엔진 미설정/비활성 · 원격 소유권 확인 필요'
+        name = config.get('name') or name
         try:
-            item = db.session.get(ModelDownload, item_id)
-            if not item or ModelDownload.is_blocked(item.infohash, item.magnet):
-                return {'ret': 'fail', 'msg': '항목이 없거나 차단된 콘텐츠입니다.'}
-            if item.status not in ('pending', 'pending_local_staging', 'downloaded', 'waiting_transporter',
-                                   'pending_upload', 'move_failed', 'failed', 'completed', 'cancelled'):
-                return {'ret': 'fail', 'msg': '진행 중인 전송이 종료된 뒤 처음부터 다시 받을 수 있습니다.'}
-            profile = FeederUtil.get_item_profile(item) or {}
-            routing = dict((item.upload_state or {}).get('routing') or {})
-            raw_chain = profile.get('priority_chain') if profile or routing.get('profile_name') else item.priority_chain
-            chain = []
-            seen = set()
-            if isinstance(raw_chain, (list, tuple)):
-                for engine_name in raw_chain:
-                    name = str(engine_name).strip()
-                    config = FeederUtil.get_downloader_by_name(name) if name else None
-                    if config:
-                        name = str(config.get('name') or name).strip()
-                    if name and name.lower() not in seen:
-                        seen.add(name.lower())
-                        chain.append(name)
-            old_state = dict(item.upload_state or {})
-            snapshot = DownloadBlock.snapshot(item)
-            item.status = 'cancelled'
-            item.error_message = '처음부터 다시 받기 준비 중: 기존 작업과 엔진 큐를 확인합니다.'
+            engine = engine or DownloadUtil.create_engine(config)
+            if not engine:
+                raise ValueError()
+            if queues is None:
+                options = {'resolve_paths': False} if FeederUtil.disabled_engine_names([config]) else {}
+                rows, error = DownloadUtil.engine_status(engine, **options)
+                if TaskDownload._engine_auth_error(engine, error, 'get_status'):
+                    return 'unknown', None, engine, '소유 엔진 인증 확인 필요'
+            else:
+                rows, error = queues.get(name), (errors or {}).get(name)
+            if error or not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                return 'unknown', None, engine, '소유 엔진 원격 목록 조회 미확인'
+        except Exception:
+            return 'unknown', None, engine, '소유 엔진 연결/응답 미확인'
+        target_hash = DownloadUtil._queue_hash(FeederUtil.extract_info_hash(item.magnet) or item.infohash)
+        is_pikpak = getattr(engine, 'ENGINE_ID', '') == 'pikpak'
+        if is_pikpak:
+            if task_id is None:
+                tid = DownloadUtil.pikpak_task_id(engine, item)
+            if not tid:
+                return 'unknown', None, engine, 'PikPak 저장 작업 ID 확인 필요'
+        elif not target_hash:
+            return 'unknown', None, engine, '원본 콘텐츠 해시 확인 필요'
+        matches = [row for row in rows if (tid and str(row.get('task_id') or row.get('id') or '') == tid) or
+                   (not is_pikpak and DownloadUtil._queue_match(row, target_hash, '', False) is True)]
+        if len(matches) > 1:
+            return 'unknown', None, engine, '동일 해시/작업 ID 중복 · 원격 소유권 확인 필요'
+        if matches:
+            row = matches[0]
+            remote_id = str(row.get('task_id') or row.get('id') or '')
+            try:
+                identity_match = DownloadUtil.match_download_source(engine, item, row)
+            except RuntimeError as exc:
+                return 'unknown', None, engine, str(exc)
+            if (not remote_id or (tid and remote_id != tid) or
+                    identity_match is not True):
+                return 'unknown', None, engine, '원격 작업 ID/해시 불일치 · 원격 소유권 확인 필요'
+            owner = db.session.query(ModelDownload.id).filter(ModelDownload.id != item.id,
+                ModelDownload.status.notin_(['failed', 'cancelled', 'blocked']),
+                or_(func.lower(ModelDownload.infohash) == target_hash,
+                    and_(ModelDownload.current_engine_name == name, ModelDownload.engine_task_id == remote_id))).first()
+            if owner:
+                return 'unknown', None, engine, '다른 DB 항목의 원격 소유권 확인 필요'
+            return 'found', row, engine, ''
+        if (getattr(engine, 'status_list_complete', True) is not True or
+                any(DownloadUtil.match_download_source(engine, item, row) is None for row in rows)):
+            return 'unknown', None, engine, '원격 목록이 불완전하거나 해시 미확인 · 페이지 범위 밖 부재 판정 금지'
+        if db.session.query(ModelDownload.id).filter(ModelDownload.id != item.id,
+                func.lower(ModelDownload.infohash) == target_hash,
+                ModelDownload.status.notin_(['failed', 'cancelled', 'blocked'])).first():
+            return 'unknown', None, engine, '다른 DB 항목의 동일 해시 소유권 확인 필요'
+        return 'absent', None, engine, ''
+
+
+    @staticmethod
+    def release_download_source(item, engine):
+        """자동 폴백의 정확한 소스 삭제와 완전한 목록의 부재를 확인한다."""
+        from .util_block import DownloadBlock
+        name = item.current_engine_name
+        expected = (item.status, item.current_engine_name, item.engine_task_id, item.infohash)
+        db.session.commit()
+        result, row, _, reason = TaskDownload._probe_download_source(item, name, engine)
+        db.session.refresh(item)
+        if expected != (item.status, item.current_engine_name, item.engine_task_id, item.infohash) or DownloadBlock.stopped(item.id):
+            return False
+        if result == 'found' and getattr(engine, 'status_list_complete', True) is not True:
+            result, reason = 'unknown', '소유 엔진 목록이 불완전하여 삭제 확인 보류'
+        if result == 'found':
+            if DownloadBlock.stopped(item.id):
+                return False
+            try:
+                tid = str(row.get('task_id') or row.get('id'))
+                deleted = (engine.delete_task(tid, item=item) if getattr(engine, 'ENGINE_ID', '') == 'pikpak' else engine.delete_task(tid)) is True
+            except Exception:
+                deleted = False
+            if not deleted:
+                result, reason = 'unknown', '기존 원격 작업 삭제 실패'
+            else:
+                result, _, _, reason = TaskDownload._probe_download_source(item, name, engine)
+                if result == 'found':
+                    reason = '삭제 후에도 기존 원격 작업 존재'
+        db.session.refresh(item)
+        if expected != (item.status, item.current_engine_name, item.engine_task_id, item.infohash) or DownloadBlock.stopped(item.id):
+            return False
+        if result != 'absent':
+            item.error_message = (reason or '기존 원격 소유권 미확인') + ' · 소스 보존, 엔진 전환 보류'
             db.session.commit()
-            prepared = True
-            if not chain:
-                raise ValueError('다운로드 프로필의 엔진 체인이 비어 있거나 유효하지 않습니다. 프로필 설정을 확인해주세요.')
-            if not FeederUtil.get_downloader_by_name(chain[0]):
-                raise ValueError(f'{chain[0]}: 프로필의 첫 다운로드 엔진 설정을 찾을 수 없습니다.')
-            destination = routing.get('destination') if isinstance(routing.get('destination'), dict) else FeederUtil.get_profile_destination(profile, chain[0])
+            return False
+        return True
+
+    @staticmethod
+    def initialize(item_id, profile_name=''):
+        """수동 초기화는 원격 정리를 시도한 뒤 다음 다운로드 시도를 준비한다."""
+        item = db.session.get(ModelDownload, item_id)
+        if not item or item.download_action() != 'initialize' or ModelDownload.is_blocked(item.infohash, item.magnet):
+            return {'ret': 'fail', 'msg': '다운로드 또는 이송 준비 단계의 배정된 작업만 초기화할 수 있습니다.'}
+        warnings = DownloadUtil.initialize_source(item)
+        profile = FeederUtil.get_item_profile(item) or {}
+        if profile_name and profile_name != profile.get('name'):
+            selected = next((entry for entry in FeederUtil.get_download_profiles() if entry.get('name') == profile_name), None)
+            if selected:
+                state = dict(item.upload_state or {})
+                routing = dict(state.get('routing') or {}, profile_name=profile_name)
+                item.upload_state = dict(state, routing=routing)
+                item.priority_chain = list(routing.get('priority_chain', selected.get('priority_chain', [])))
+        FeederUtil.reset_download_attempt(item)
+        state = dict(item.upload_state or {})
+        state.pop('deferred_remote_cleanup', None)
+        routing = dict(state.get('routing') or {})
+        if routing.pop('pikpak_vip_override', None):
+            if routing:
+                state['routing'] = routing
+            else:
+                state.pop('routing', None)
+        item.upload_state = state or None
+        db.session.commit()
+        TaskDownload.failed_ids_in_session.discard(item_id)
+        message = '초기화했습니다. 다음 등록 실행에서 현재 우선순위와 비활성 엔진 건너뛰기 설정을 적용합니다.'
+        if warnings:
+            message += ' 기존 원격 작업·파일 삭제에 실패한 부분이 있습니다: ' + str('; '.join(warnings))
+        DownloadActivity.record('다운로드 초기화', f'작업 #{item_id} · {message}', 'warning' if warnings else 'info')
+        return {'ret': 'success', 'msg': message, 'warning': bool(warnings)}
+
+    @staticmethod
+    def _stop_transfer_for_redownload(item):
+        """기존 전송 종료와 정산을 확인하기 전에는 시도 기록을 지우지 않는다."""
+        db.session.refresh(item)
+        state = item.upload_state or {}
+        if item.status == 'relay_transferring' or state.get('relay_claim_id'):
+            return '외부 릴레이의 개별 종료를 확인할 수 없습니다. 릴레이 결과가 반영된 뒤 다시 시도해주세요.'
+
+        remote = state.get('worker') or {}
+        remote_copy = bool(remote and not remote.get('settled')
+                           and state.get('phase') not in ('uploaded', 'shared_incoming', 'moved'))
+        pid = UploadUtil.item_rclone_pid(item.id)
+        if not (pid or remote_copy) and item.status in ('local_staging', 'uploading'):
+            return '기존 전송의 종료를 확인할 수 없습니다. 항목 상태를 다시 확인해주세요.'
+
+        if pid or remote_copy or item.status == 'pending_relay':
+            # 기존 중단 표시를 사용해 해당 항목의 후속 전송과 릴레이 신규 선점을 막는다.
+            item.status = 'failed'
+            item.error_message = '사용자 전송 중단 요청 · 종료 확인 중'
+            db.session.commit()
+            if UploadUtil.item_rclone_pid(item.id):
+                UploadUtil.kill_item_rclone(item.id)
+                if UploadUtil.item_rclone_pid(item.id):
+                    return '기존 Rclone 프로세스 종료를 확인하지 못했습니다.'
+
+        if remote_copy:
+            payload = remote.get('payload') or {}
+            if not (remote.get('endpoint') and remote.get('job_id') and payload.get('source') and payload.get('destination')):
+                return '기존 원격 전송의 저장된 작업 ID나 경로를 확인할 수 없습니다.'
+            try:
+                job = RemoteWorker.cancel_snapshot(state)
+                if job == {'status': 'cancelled', 'cancel_requested': True}:
+                    # 워커가 작업 부재와 이후 등록 차단을 함께 확인한 응답이다.
+                    job = dict(payload, job_id=remote['job_id'], status='cancelled', _missing=True)
+                RemoteWorker._validate_job(remote, job)
+            except WorkerError as exc:
+                return '기존 원격 전송 종료를 확인하지 못했습니다. ' + str(exc)
+            db.session.refresh(item)
+            if ((item.upload_state or {}).get('worker') or {}).get('job_id') != remote['job_id']:
+                return '전송 작업이 변경되었습니다. 항목 상태를 다시 확인해주세요.'
+            UploadUtil.settle_usage(item, None, job.get('chargeable_bytes'))
+            item.upload_state = dict(item.upload_state or {}, worker=RemoteWorker.settled_worker(remote, job))
+            db.session.commit()
+            RemoteWorker.acknowledge(item.upload_state)
+
+        db.session.refresh(item)
+        state = item.upload_state or {}
+        if item.status == 'relay_transferring' or state.get('relay_claim_id'):
+            return '외부 릴레이의 개별 종료를 확인할 수 없습니다. 릴레이 결과가 반영된 뒤 다시 시도해주세요.'
+        usage = state.get('usage') or {}
+        if (item.error_message or '').startswith('사용자 전송 중단') and usage and not usage.get('settled'):
+            return '기존 업로드의 사용량 정산을 확인한 뒤 다시 시도해주세요.'
+        return None
+
+    @staticmethod
+    def redownload(item_id, profile_name, engine_chain=None, delete_remote=False, pikpak_vip_override=False):
+        """프로필과 단건 엔진 설정으로 다음 다운로드 시도를 준비한다."""
+        item = db.session.get(ModelDownload, item_id)
+        if not item:
+            return {'ret': 'fail', 'msg': '항목을 찾을 수 없습니다.'}
+        if ModelDownload.is_blocked(item.infohash, item.magnet):
+            return {'ret': 'fail', 'msg': '차단된 콘텐츠입니다. 차단 목록에서 해제해주세요.'}
+        if pikpak_vip_override and engine_chain is None:
+            return {'ret': 'fail', 'msg': '비활성 PikPak 예외를 적용하려면 다운로드 엔진을 지정해주세요.'}
+        profile = next((p for p in FeederUtil.get_download_profiles()
+                        if profile_name and p.get('name') == profile_name), None)
+        if profile is None:
+            return {'ret': 'fail', 'msg': '현재 설정에 있는 다운로드 프로필을 선택해주세요.'}
+        profile_chain = profile.get('priority_chain') or []
+        chain = list(profile_chain)
+        routing = {'profile_name': profile_name}
+        if engine_chain is not None:
+            if not isinstance(engine_chain, list) or not engine_chain or any(
+                    not isinstance(name, str) or not name.strip() for name in engine_chain):
+                return {'ret': 'fail', 'msg': '다운로드 엔진을 1개 이상 선택해주세요.'}
+            engines = {cfg['name'].strip().lower(): cfg for cfg in FeederUtil.get_downloaders() if cfg.get('name')}
+            keys = [name.strip().lower() for name in engine_chain]
+            if any(key not in engines for key in keys) or len(set(keys)) != len(keys):
+                return {'ret': 'fail', 'msg': '현재 설정에 있는 다운로드 엔진을 중복 없이 선택해주세요.'}
+            chain = [engines[key]['name'] for key in keys]
+            if pikpak_vip_override:
+                disabled = FeederUtil.disabled_engine_names(engines.values())
+                override = next((engines[key]['name'] for key in keys if key in disabled and FeederUtil.can_override_pikpak(engines[key])), None)
+                if not override:
+                    return {'ret': 'fail', 'msg': '체인에서 사용 가능한 비활성 PikPak 엔진을 선택해주세요.'}
+                routing['pikpak_vip_override'] = override
+
+            original_engine = profile_chain[0] if profile_chain else ''
+            current_profile = FeederUtil.get_item_profile(item) or {}
+            original_routing = (item.upload_state or {}).get('routing') or {}
+            override = original_routing.get('destination') if current_profile.get('name') == profile_name else None
+            if isinstance(override, dict):
+                engine = FeederUtil.get_downloader_by_name(original_engine) or {}
+                destination = dict(override)
+                if destination.get('type') == 'local':
+                    destination = FeederUtil.resolve_destination_paths(destination, engine, profile)
+            else:
+                destination = FeederUtil.get_profile_destination(profile, original_engine)
             error = FeederUtil.validate_destination(destination)
             if error:
-                raise ValueError(error)
-            if snapshot['state'].get('cleanup_error'):
-                raise ValueError(snapshot['state']['cleanup_error'])
-            cleanup_item = SimpleNamespace(infohash=item.infohash, magnet=item.magnet, title=item.title,
-                current_engine_name=item.current_engine_name, engine_task_id=item.engine_task_id,
-                priority_chain=chain)
-            DownloadActivity.record('처음부터 다시 받기', f'작업 #{item_id} · 기존 작업 종료와 엔진 큐 삭제 확인 중')
-            UploadUtil.kill_item_rclone(item_id)
-            if old_state.get('worker'):
-                RemoteWorker.cancel_snapshot(old_state)
-                worker = old_state['worker']
-                job = RemoteWorker.client(worker['endpoint']).job(worker['job_id'])
-                item = db.session.get(ModelDownload, item_id)
-                settled = RemoteWorker.settled_worker(worker, job) if job else dict(worker, settled=True)
-                item.upload_state = dict(item.upload_state or {}, worker=settled)
-                UploadUtil.settle_usage(item, None, job.get('chargeable_bytes') if job else None)
-                db.session.commit()
-            else:
-                UploadUtil.settle_usage(item, None)
-                db.session.commit()
-            deferred = list(old_state.get('deferred_remote_cleanup') or [])
-            pending_cleanup = DownloadUtil.delete_remote_tasks(cleanup_item, strict=True, verify_absent=True, defer_errors=True) or []
-            for entry in pending_cleanup:
-                already_known = not entry.get('task_id') and any(
-                    str(old.get('engine_name') or '').strip().lower() == str(entry.get('engine_name') or '').strip().lower() and
-                    old.get('infohash') == entry.get('infohash') for old in deferred)
-                if entry not in deferred and not already_known:
-                    deferred.append(entry)
-            item = db.session.get(ModelDownload, item_id)
-            if deferred:
-                item.upload_state = dict(item.upload_state or {}, deferred_remote_cleanup=deferred)
-                db.session.commit()
-            DownloadBlock.cleanup_temporary(snapshot)
-            item = db.session.get(ModelDownload, item_id)
-            if not item or ModelDownload.is_blocked(item.infohash, item.magnet):
-                return {'ret': 'fail', 'msg': '항목이 삭제되었거나 차단되었습니다. 다시 등록하지 않습니다.'}
-            if (item.upload_state or {}).get('worker'):
-                item.upload_state = dict(item.upload_state, cleanup_pending=False)
-                db.session.commit()
-                RemoteWorker.acknowledge(dict(item.upload_state))
-            item.priority_chain = chain
-            item.current_engine_index = 0
-            for field in ('current_engine_name', 'engine_task_id', 'engine_added_time', 'local_path',
-                          'gdrive_account', 'completed_time', 'last_status_time', 'remote_missing_since',
-                          'last_move_attempt_time', 'error_message', 'transfer_error_type',
-                          'source_unavailable_since', 'upload_retry_after'):
-                setattr(item, field, None)
-            FeederUtil.clear_transfer_state(item)
-            item.file_name = item.source_file_name or item.title
-            item.file_size = 0
-            item.video_manifest = None
-            item.destination_type = destination.get('type') or ''
-            item.gdrive_upload_path = destination.get('upload_path', '')
-            item.gdrive_complete_path = destination.get('complete_path', '')
-            item.gdrive_remote_id = destination.get('shared_drive_id') or ''
-            item.status = 'pending'
-            db.session.commit()
-            TaskDownload.failed_ids_in_session.discard(item_id)
-            cleanup_message = '원격 정리 보류(계정 복구 후 정리)' if deferred else '원격 정리 완료'
-            DownloadActivity.record('처음부터 다시 받기', f'작업 #{item_id} · {cleanup_message} · 첫 엔진 다운로드 대기열 등록')
-            return {'ret': 'success', 'msg': f'{cleanup_message}. 임시 파일 정리 후 1순위 엔진 다운로드 대기열에 등록했습니다. 중단 상태라면 개별 실행 또는 작업 재개를 눌러주세요.'}
-        except Exception as exc:
-            db.session.rollback()
-            message = redact_log(str(exc)) if isinstance(exc, (ValueError, WorkerError, RuntimeError)) else '기존 작업 또는 임시 파일 정리가 끝나지 않았습니다. 플랫폼 로그를 확인해주세요.'
-            logger.warning('[DownloadRestart] 작업 %s 준비 실패: %s', item_id, message)
-            if prepared:
-                item = db.session.get(ModelDownload, item_id)
-                if item and item.status == 'cancelled':
-                    item.error_message = '처음부터 다시 받기 보류: ' + message
-                    db.session.commit()
-            return {'ret': 'fail', 'msg': message}
-        finally:
-            FeederUtil.release_runtime_lock(lock_name, owner)
+                return {'ret': 'fail', 'msg': error}
+            routing.update(priority_chain=chain, destination=destination)
+
+        error = TaskDownload._stop_transfer_for_redownload(item)
+        if error:
+            return {'ret': 'fail', 'msg': error}
+        if delete_remote:
+            previous = (item.status, item.current_engine_name, item.engine_task_id, item.upload_state)
+            DownloadUtil.delete_remote_tasks(item, extra_engine_names=chain)
+            db.session.refresh(item)
+            if previous != (item.status, item.current_engine_name, item.engine_task_id, item.upload_state):
+                return {'ret': 'fail', 'msg': '원격 작업 정리 중 항목 상태가 바뀌었습니다. 새 상태를 확인해주세요.'}
+        FeederUtil.reset_download_attempt(item)
+        item.priority_chain = chain
+        item.upload_state = {'routing': routing}
+        FeederUtil.refresh_transfer_destination(item, profile)
+        db.session.commit()
+        TaskDownload.failed_ids_in_session.discard(item_id)
+        message = f'작업 #{item_id}: 다시 받기 대기 (프로필: {profile_name})'
+        if delete_remote:
+            message += ' · 기존 원격 작업 정리를 시도했습니다.'
+        DownloadActivity.record('다시 받기', message)
+        return {'ret': 'success', 'msg': message}
+
 
     @staticmethod
     def reserve_single_item(item_id):
@@ -523,7 +754,11 @@ class TaskDownload:
                     item_id = getattr(e, 'wait_item_id', None)
                     if type(item_id) is int:
                         detail += f', 작업 #{item_id}'
-                    message = f'원격 워커 대기 120초 초과 · 마지막 원인: {reason} ({detail}) · 현재 실행 종료, 다음 스케줄러 주기 재시도'
+                    engine_name = getattr(e, 'wait_engine_name', None)
+                    if engine_name:
+                        detail += f', 엔진 {engine_name}'
+                    message = (f'원격 워커 대기 120초 초과 · 마지막 원인: {reason} ({detail}) · 현재 실행 종료, 다음 스케줄러 주기 재시도'
+                               f'\n{e}')
                     DownloadActivity.record('원격 워커 대기', message, 'warning')
                     logger.warning('[DownloadPipeline] %s', message)
                     return
@@ -710,7 +945,6 @@ class TaskDownload:
                         infohash=infohash
                     )
                     dl_item.priority_chain = priority_chain
-                    dl_item.current_engine_index = 0
                     dl_item.destination_type = dest_type
                     if not dest_type:
                         dl_item.error_message = '엔진 기본 목적지 또는 엔진별 오버라이드를 설정해주세요.'
@@ -836,6 +1070,9 @@ class TaskDownload:
                 True
             )
             use_local_staging = str(use_local_staging).lower() in ['true', 'on', '1']
+            is_cd2 = engine_cfg.get('engine_type') == 'cd2'
+            if is_cd2 and current_dest_type == 'local':
+                use_local_staging = os.path.isabs((dest_cfg.get('complete_path') or dest_cfg.get('target_folder') or '').strip())
             if transporter and getattr(transporter, 'FORCE_REMOTE_SOURCE', False):
                 use_local_staging = False
 
@@ -854,7 +1091,8 @@ class TaskDownload:
                 logger.info(f"[DownloadPipeline] 설정 변경 감지: 로컬 스테이징 해제 -> 다이렉트 전송 대기(downloaded)로 리라우팅 -> {item.title}")
                 updated_count += 1
 
-            elif not is_relay_dest and is_remote_src and use_local_staging and item.status == 'downloaded' and not os.path.exists(src_path):
+            elif (not is_relay_dest and is_remote_src and use_local_staging and item.status == 'downloaded' and
+                  (is_cd2 or not os.path.exists(src_path))):
                 item.status = 'pending_local_staging'
                 logger.info(f"[DownloadPipeline] 설정 변경 감지: 로컬 스테이징 적용 -> 로컬 스테이징(pending_local_staging)으로 리라우팅 -> {item.title}")
                 updated_count += 1
@@ -879,10 +1117,7 @@ class TaskDownload:
 
     @staticmethod
     def _engine_retry_text(message):
-        message = re.sub(r'(?i)(?:magnet:\?|ed2k://)[^\s]+', '[링크 숨김]', str(message))
-        message = re.sub(r'\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]+)?\b', '[주소 숨김]', message)
-        message = re.sub(r'\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b', '[JWT 숨김]', message)
-        return redact_log(message, limit=700)
+        return str(message)
 
     @staticmethod
     def _engine_retry_record(item, retry, message):
@@ -891,7 +1126,8 @@ class TaskDownload:
         item.upload_state = dict(item.upload_state or {}, engine_retry=retry)
         item.error_message = retry['last_message']
         db.session.commit()
-        logger.warning('[EngineRetry] %s', item.error_message)
+        logger.warning('[EngineRetry] 작업 #%s · 엔진 %s · 원격 작업 %s · 조치: %s',
+            item.id, item.current_engine_name or retry.get('engine'), item.engine_task_id, item.error_message)
 
     @staticmethod
     def _engine_chain_failure(item):
@@ -900,7 +1136,7 @@ class TaskDownload:
         last = item.error_message or retry.get('last_message')
         if last and last not in reasons:
             reasons.append(last)
-        return '모든 다운로더 우선순위 체인 소진' + (' · 마지막 실패: ' + TaskDownload._engine_retry_text(' | '.join(reversed(reasons[-8:]))) if reasons else '')
+        return '모든 다운로더 우선순위 체인 소진' + (' · 마지막 실패: ' + TaskDownload._engine_retry_text(' | '.join(reversed(reasons))) if reasons else '')
 
     @staticmethod
     def _retry_engine_error(item_id, engine, config, remote, complete=True):
@@ -921,7 +1157,7 @@ class TaskDownload:
                 return None
             row = db.session.query(ModelDownload).populate_existing().filter(
                 ModelDownload.id == item_id, ModelDownload.status.in_(['pending', 'downloading'])).first()
-            if not row or (row.current_engine_index or 0) != index:
+            if not row:
                 return None
             chain = row.priority_chain or []
             if index >= len(chain) or chain[index] != name or (row.infohash, row.magnet) != expected_source:
@@ -938,11 +1174,13 @@ class TaskDownload:
         if not item:
             return
         name = config['name']
-        if remote and FeederUtil.engine_auth_error(engine, remote.get('error') or remote.get('error_message'), 'task_status'):
+        if remote and TaskDownload._engine_auth_error(engine, remote.get('error') or remote.get('error_message'), 'task_status'):
             return
-        if not (FeederUtil.get_downloader_by_name(name) or {}).get('enabled', True):
+        current_config = FeederUtil.get_downloader_by_name(name)
+        if not TaskDownload._engine_enabled(current_config, FeederUtil.pikpak_override_name(item)):
             return
-        index = item.current_engine_index or 0
+        status_options = {'resolve_paths': False} if FeederUtil.disabled_engine_names([current_config]) else {}
+        index = TaskDownload._pending_engine_index(item, name)
         expected_tid, expected_status = item.engine_task_id, item.status
         expected_source = (item.infohash, item.magnet)
         # Transfer/worker checkpoints own their source; never clean them on engine error.
@@ -953,8 +1191,9 @@ class TaskDownload:
             return
         state = item.upload_state or {}
         old = state.get('engine_retry') or {}
-        retry = dict(old) if old.get('engine') == name and old.get('index') == index else {
+        retry = dict(old) if old.get('engine') == name else {
             'engine': name, 'index': index, 'used': 0, 'failures': list(old.get('failures') or [])[-7:]}
+        retry['index'] = index
         now = datetime.now().timestamp()
         if now < retry.get('next_at', 0):
             return
@@ -963,18 +1202,27 @@ class TaskDownload:
         # Cached dispatch/poll rows are insufficient for destructive recovery.
         # A fresh complete list also detects duplicate hashes and accepted timeout RPCs.
         try:
-            rows, status_error = engine.get_status()
-            if FeederUtil.engine_auth_error(engine, status_error, 'get_status'):
+            rows, status_error = DownloadUtil.engine_status(engine, **status_options)
+            if TaskDownload._engine_auth_error(engine, status_error, 'get_status'):
                 return
-        except Exception:
-            rows, status_error = [], '조회 실패'
+        except Exception as exc:
+            DownloadUtil.log_engine_error(engine, '자동 재시도 상태 조회', exc)
+            rows, status_error = [], str(exc)
         item = current()
         if not item:
             return
+        is_pikpak = getattr(engine, 'ENGINE_ID', '') == 'pikpak'
+        saved_id = DownloadUtil.pikpak_task_id(engine, item) if is_pikpak else item.engine_task_id
+        if is_pikpak and (retry.get('stage') == 'uncertain' or retry.get('received_task_id')) and not saved_id:
+            retry['next_at'] = now + 60
+            TaskDownload._engine_retry_record(item, retry, 'PikPak 재등록 접수 확인 대기 · 중복 등록 보류')
+            return
         matches = [r for r in rows if
-                   (item.engine_task_id and str(r.get('task_id') or r.get('id') or '') == str(item.engine_task_id)) or
-                   (item.infohash and str(r.get('hash') or '').lower() == item.infohash.lower())]
-        if status_error or not getattr(engine, 'status_list_complete', True) or len(matches) > 1:
+                   (saved_id and str(r.get('task_id') or r.get('id') or '') == str(saved_id)) or
+                   (not is_pikpak and item.infohash and str(r.get('hash') or '').lower() == item.infohash.lower())]
+        if (status_error or not getattr(engine, 'status_list_complete', True) or len(matches) > 1 or
+                any(DownloadUtil.match_download_source(engine, item, row) is None for row in rows) or
+                any(DownloadUtil.match_download_source(engine, item, row) is not True for row in matches)):
             retry['next_at'] = now + 60
             TaskDownload._engine_retry_record(item, retry,
                 f'[{name}] 원격 목록 미확인/작업 중복 · 정리 확인 필요, 재등록 보류')
@@ -982,7 +1230,16 @@ class TaskDownload:
         remote = matches[0] if matches else None
         stage = retry.get('stage')
         used = retry.get('used', 0)
-        tid = str((remote or {}).get('task_id') or (remote or {}).get('id') or item.engine_task_id or '')
+        if getattr(engine, 'ENGINE_ID', '') == 'pikpak' and remote and remote.get('status') == 'error':
+            vip = getattr(TaskDownload._registration_context, 'vip_snapshots', {}).get(name)
+            vip = vip if vip is not None else engine.registration_eligibility(refresh=False)
+            cached, cache_reason = ('unknown', '') if vip.get('state') != 'eligible' else engine.cached_magnet(item.magnet)
+            if vip.get('state') != 'eligible' or cached != 'cached':
+                retry['next_at'] = now + 60
+                TaskDownload._engine_retry_record(item, retry,
+                    'PikPak VIP/캐시 확인 대기 · 기존 오류 작업/소스 보존 · ' + (vip.get('reason') or cache_reason))
+                return
+        tid = str((remote or {}).get('task_id') or (remote or {}).get('id') or saved_id or '')
         if (remote and item.engine_task_id and tid != str(item.engine_task_id) and stage != 'uncertain'):
             retry['next_at'] = now + 60
             TaskDownload._engine_retry_record(item, retry,
@@ -991,11 +1248,15 @@ class TaskDownload:
         if remote and remote.get('status') != 'error':
             item.status = 'downloading'
             item.current_engine_name = name
+            item.current_engine_index = index
             item.engine_task_id = tid
             if retry.get('upload_path') is not None:
-                item.gdrive_upload_path = retry['upload_path']
-                item.upload_state = dict(item.upload_state or {}, download_source={
-                    'engine_name': name, 'task_id': tid, 'upload_path': retry['upload_path']})
+                if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                    FeederUtil.refresh_transfer_destination(item)
+                else:
+                    item.gdrive_upload_path = retry['upload_path']
+                item.upload_state = dict(item.upload_state or {}, download_source=dict(
+                    (item.upload_state or {}).get('download_source') or {}, engine_name=name, task_id=tid, upload_path=retry['upload_path']))
             retry.update(stage='monitoring', next_at=0)
             TaskDownload._engine_retry_record(item, retry, f'[{name}] 기존 작업 재연동 · 자동 재시도 {used}/2')
             return
@@ -1003,19 +1264,17 @@ class TaskDownload:
             item.current_engine_name = name
             item.engine_task_id = tid
             expected_tid = tid
-            code = remote.get('statusCode', remote.get('state', 'error'))
-            if config.get('engine_type') == 'cd2':
-                cause = 'CD2 ERROR(3), 상세 실패 사유 미제공'
-            else:
-                detail = remote.get('error_message') or remote.get('error') or remote.get('message') or ''
-                cause = f'ERROR({code})' + (f', {redact_log(str(detail))[:300]}' if detail else ', 상세 실패 사유 미제공')
-            cause = TaskDownload._engine_retry_text(cause)
+            code = remote.get('statusCode', remote.get('phase', remote.get('state', remote.get('status'))))
+            original = remote.get('raw_status')
+            if original is None:
+                original = {key: remote[key] for key in ('statusCode', 'phase', 'state', 'error_message', 'error', 'message', 'details') if key in remote}
+            cause = json.dumps(original, ensure_ascii=False, default=str) if not isinstance(original, str) else original
             retry['cause'] = cause
-            retry['remote_code'] = code if isinstance(code, (int, float)) else TaskDownload._engine_retry_text(code)
-        cause = retry.get('cause', '원격 오류, 상세 실패 사유 미제공')
+            retry['remote_code'] = code
+        cause = retry.get('cause', '')
 
         def record(message):
-            TaskDownload._engine_retry_record(item, retry, f'[{name}] {cause} · {message}')
+            TaskDownload._engine_retry_record(item, retry, f'[{name}] 원문: {cause} · 조치: {message}')
 
         if current() is None:
             return
@@ -1065,6 +1324,7 @@ class TaskDownload:
                     return
                 if restarted:
                     item.status = 'downloading'
+                    item.current_engine_index = index
                     retry.update(stage='monitoring', next_at=0)
                     record(f'자동 재시도 {used}/2 · 원격 재시작 요청 성공')
                     return
@@ -1078,7 +1338,7 @@ class TaskDownload:
             if current() is None:
                 return
             try:
-                deleted = engine.delete_task(tid)
+                deleted = engine.delete_task(tid, item=item) if getattr(engine, 'ENGINE_ID', '') == 'pikpak' else engine.delete_task(tid)
             except Exception:
                 deleted = False
             item = current()
@@ -1089,8 +1349,8 @@ class TaskDownload:
                 record(f'자동 재시도 {used}/2 · 오류 이력 정리 실패 · 정리 확인 필요, 재등록 보류')
                 return
             try:
-                rows, err = engine.get_status()
-                if FeederUtil.engine_auth_error(engine, err, 'get_status'):
+                rows, err = DownloadUtil.engine_status(engine, **status_options)
+                if TaskDownload._engine_auth_error(engine, err, 'get_status'):
                     return
             except Exception:
                 rows, err = [], '조회 실패'
@@ -1099,7 +1359,8 @@ class TaskDownload:
                 return
             matches = [r for r in rows if str(r.get('task_id') or r.get('id') or '') == tid or
                        (item.infohash and str(r.get('hash') or '').lower() == item.infohash.lower())]
-            if err or not getattr(engine, 'status_list_complete', True) or matches:
+            if (err or not getattr(engine, 'status_list_complete', True) or matches or
+                    any(DownloadUtil.match_download_source(engine, item, row) is None for row in rows)):
                 retry.update(stage='cleanup', next_at=now + 60)
                 record(f'자동 재시도 {used}/2 · 오류 이력 삭제 결과 미확인 · 정리 확인 필요')
                 return
@@ -1107,11 +1368,13 @@ class TaskDownload:
             message = f'[{name}] {cause}, 자동 재시도 {used}/2 소진'
             retry.update(stage='exhausted', next_at=0,
                          failures=(list(retry.get('failures') or []) + [message])[-8:])
-            item.current_engine_index = index + 1
-            item.status = 'pending'
-            item.engine_task_id = None
-            item.current_engine_name = None
+            TaskDownload._set_pending_engine_index(item, index + 1)
+            FeederUtil.reset_download_attempt(item)
             record(f'자동 재시도 {used}/2 소진 → ' + ('다음 엔진' if index + 1 < len(item.priority_chain or []) else '다음 엔진 없음'))
+            if index + 1 >= len(item.priority_chain or []):
+                item.status = 'failed'
+                item.error_message = TaskDownload._engine_chain_failure(item)
+                db.session.commit()
             return
         profile = FeederUtil.get_item_profile(item) or {}
         dest = FeederUtil.get_profile_destination(profile, name, item)
@@ -1129,7 +1392,9 @@ class TaskDownload:
         if not TaskDownload._admit_registration(config, consume=False):
             return
         retry.update(stage='uncertain', next_at=now + 60, upload_path=upload_path)
-        item.status = 'pending'
+        TaskDownload._set_pending_engine_index(item, index)
+        FeederUtil.reset_download_attempt(item)
+        expected_tid = None
         expected_status = 'pending'
         record(f'자동 재시도 {used}/2 · 재등록 접수 확인 중')
         if current() is None:
@@ -1137,32 +1402,39 @@ class TaskDownload:
         try:
             if not TaskDownload._admit_registration(config):
                 return
-            success, new_tid, err = DownloadUtil.add_magnet(engine, item.magnet, title=item.title, upload_path=upload_path)
-            if not success and FeederUtil.engine_auth_error(engine, err, 'add_magnet'):
+            if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                success, new_tid, err = DownloadUtil.add_magnet(engine, item.magnet, title=item.title, upload_path=upload_path,
+                    new_registration=True, vip_snapshot=getattr(TaskDownload._registration_context, 'vip_snapshots', {}).get(name))
+            else:
+                success, new_tid, err = DownloadUtil.add_magnet(engine, item.magnet, title=item.title, upload_path=upload_path)
+            if not success and TaskDownload._engine_auth_error(engine, err, 'add_magnet'):
                 return
-        except Exception:
+        except Exception as exc:
+            DownloadUtil.log_engine_error(engine, '자동 재등록 요청', exc)
             success, new_tid, err = False, None, '재등록 응답 미확인'
         item = current()
         if not item:
             return
         if not success or not new_tid:
+            if getattr(engine, 'ENGINE_ID', '') == 'pikpak' and getattr(engine, '_registration_received_task_id', None):
+                retry['received_task_id'] = engine._registration_received_task_id
             retry['transient'] = any(word in str(err).lower() for word in ('timeout', 'timed out', 'connection', 'connect', 'unavailable', '통신', '연결', '미확인'))
             if any(word in str(err).lower() for word in ('queue full', 'maximum allowed', 'too many', 'active magnets', 'limit', 'trial')):
                 retry.update(used=max(0, used - 1), stage='scheduled', next_at=now + 60)
             # No repeated add until a complete subsequent list has reconciled acceptance.
-            record(f'자동 재시도 {retry["used"]}/2 · 재등록 거부/접수 미확인: {redact_log(str(err))[:300]} · 원격 목록 재확인 대기')
+            record(f'자동 재시도 {retry["used"]}/2 · 재등록 거부/접수 미확인: {str(str(err))} · 원격 목록 재확인 대기')
             return
-        item.status = 'downloading'
-        item.engine_task_id = str(new_tid)
         item.current_engine_name = name
+        item.status = 'downloading'
+        item.current_engine_index = index
+        item.engine_task_id = str(new_tid)
         item.engine_added_time = datetime.now()
         item.remote_missing_since = None
         item.destination_type = dest.get('type') or ''
-        item.gdrive_upload_path = upload_path
+        item.gdrive_upload_path = dest.get('upload_path', '') if getattr(engine, 'ENGINE_ID', '') == 'pikpak' else upload_path
         item.gdrive_complete_path = dest.get('complete_path', '')
         item.gdrive_remote_id = dest.get('shared_drive_id') or ''
-        item.upload_state = dict(item.upload_state or {}, download_source={
-            'engine_name': name, 'task_id': str(new_tid), 'upload_path': upload_path})
+        item.upload_state = dict(item.upload_state or {}, download_source=DownloadUtil.registration_source(engine, item, new_tid, upload_path))
         retry.update(stage='monitoring', next_at=0)
         record(f'자동 재시도 {used}/2 · 동일 엔진 재등록 성공')
 
@@ -1185,15 +1457,18 @@ class TaskDownload:
         """등록 확인 대기를 기록하고 PikPak 다운로드 타이머와 분리한다."""
         now = datetime.now()
         engine_name = config.get('name')
-        index = item.current_engine_index or 0
         previous = (item.upload_state or {}).get('registration_wait') or {}
-        if previous.get('engine') != engine_name or previous.get('index') != index:
+        previous = {key: value for key, value in previous.items() if key != 'index'}
+        if previous.get('engine') != engine_name:
             previous = {}
-        first = datetime.fromisoformat(previous['first_failed_at']) if previous else now
+        first = datetime.fromisoformat(previous['first_failed_at']) if previous.get('first_failed_at') else now
         uncertain = bool(uncertain or previous.get('uncertain'))
-        wait = dict(previous, engine=engine_name, index=index,
+        wait = dict(previous, engine=engine_name,
                     first_failed_at=first.isoformat(), next_check_at=(now + timedelta(seconds=60)).isoformat(),
                     uncertain=uncertain, last_error=DownloadUtil.engine_error_detail(None, error, limit=700))
+        if previous.get('last_error') != wait['last_error']:
+            logger.warning('[DownloadDispatch] [%s] 작업 %s 등록 확인 대기\n%s', engine_name, item.id,
+                DownloadUtil.engine_error_detail(None, error, limit=None, sensitive_values=config))
         item.upload_state = dict(item.upload_state or {}, registration_wait=wait)
         hours = max(0, int(config.get('stalled_timeout_hours', 24)))
         elapsed = max(0, (now - first).total_seconds())
@@ -1208,13 +1483,17 @@ class TaskDownload:
 
     @staticmethod
     def _registration_fallback(item, engine_name, error):
+        if TaskDownload._owns_download_source(item) or ((item.upload_state or {}).get('registration_wait') or {}).get('uncertain'):
+            item.error_message = f'[{engine_name}] 기존 소스/접수 여부 확인 필요 · 신규 등록/폴백 보류'
+            db.session.commit()
+            return
         profile = FeederUtil.get_item_profile(item)
-        item.current_engine_index = (item.current_engine_index or 0) + 1
-        item.status = 'pending'
-        item.engine_task_id = None
+        next_index = TaskDownload._pending_engine_index(item, engine_name) + 1
+        TaskDownload._set_pending_engine_index(item, next_index)
+        FeederUtil.reset_download_attempt(item)
         chain = item.priority_chain or []
-        if item.current_engine_index < len(chain):
-            next_dest = FeederUtil.get_profile_destination(profile, chain[item.current_engine_index], item)
+        if next_index < len(chain):
+            next_dest = FeederUtil.get_profile_destination(profile, chain[next_index], item)
             item.destination_type = next_dest.get('type') or ''
         TaskDownload._clear_registration_wait(item)
         item.error_message = f'[{engine_name}] 추가 실패 ({TaskDownload._engine_retry_text(error)}) -> 다음 엔진 폴백'
@@ -1232,8 +1511,10 @@ class TaskDownload:
             return db.session.query(ModelDownload).populate_existing().filter_by(id=item_id, status='pending').first()
 
         items = TaskDownload._selected_query(db.session.query(ModelDownload)).filter_by(status='pending').with_entities(
-            ModelDownload.id, ModelDownload.priority_chain, ModelDownload.current_engine_index, ModelDownload.magnet,
-            ModelDownload.title, ModelDownload.feed_name, ModelDownload.gdrive_upload_path).order_by(ModelDownload.id.asc()).all()
+            ModelDownload.id, ModelDownload.priority_chain, ModelDownload.current_engine_index, ModelDownload.current_engine_name, ModelDownload.magnet,
+            ModelDownload.title, ModelDownload.feed_name, ModelDownload.gdrive_upload_path,
+            ModelDownload.engine_task_id, ModelDownload.local_path, ModelDownload.upload_state).order_by(
+                TaskDownload._pikpak_priority(), ModelDownload.id.asc()).all()
         if not items:
             return
         total_items = len(items)
@@ -1242,15 +1523,28 @@ class TaskDownload:
         pending_snapshots = []
         for item in items:
             FeederUtil.cooperate()
+            state = item.upload_state or {}
+            wait, retry = state.get('registration_wait') or {}, state.get('engine_retry') or {}
+            uncertain = bool(wait.get('uncertain') or wait.get('received_task_id') or
+                             retry.get('stage') == 'uncertain' or retry.get('received_task_id'))
+            pin_engine = (wait.get('engine') if uncertain and wait.get('engine') else
+                          retry.get('engine') if retry and retry.get('stage') != 'exhausted' else None)
+            candidate_index = (TaskDownload._pending_engine_index(item, pin_engine) if pin_engine else
+                               TaskDownload._pending_engine_index(item))
             pending_snapshots.append({
                 'id': item.id,
+                'pikpak_override': FeederUtil.pikpak_override_name(item),
                 'priority_chain': list(item.priority_chain or []),
-                'current_engine_index': item.current_engine_index or 0,
+                'current_engine_index': candidate_index,
+                'pin_engine': pin_engine,
+                'normalize_pending': item.current_engine_index is not None or item.current_engine_name is not None,
                 'magnet': item.magnet,
                 'title': item.title,
                 'feed_name': item.feed_name,
                 'gdrive_upload_path': item.gdrive_upload_path,
                 'target_hash': (FeederUtil.extract_info_hash(item.magnet) or '').lower(),
+                'source_owned': TaskDownload._owns_download_source(item),
+                'uncertain': uncertain,
             })
         db.session.rollback()
 
@@ -1259,6 +1553,7 @@ class TaskDownload:
         full_engines = set()
         engine_instances = {}
         engine_status_maps = {}
+        engine_status_rows = {}
         engine_errors = {}
 
         # Invocation-local lookup: stat is cheap even for large pending queues.
@@ -1286,11 +1581,11 @@ class TaskDownload:
             refresh_downloaders()
             return downloader_map.get(str(name).strip().lower())
 
-        def next_available_engine(chain, index, link):
+        def next_available_engine(chain, index, link, override):
             protocol = 'ed2k' if str(link).lower().startswith('ed2k://') else 'magnet'
             for next_index in range(index + 1, len(chain)):
                 candidate = downloader_by_name(chain[next_index])
-                if candidate and candidate.get('enabled', True):
+                if TaskDownload._engine_enabled(candidate, override):
                     candidate_engine = engine_instances.get(chain[next_index]) or DownloadUtil.create_engine(candidate)
                     if candidate_engine and protocol in getattr(candidate_engine, 'SUPPORTED_PROTOCOLS', ['magnet']):
                         engine_instances[chain[next_index]] = candidate_engine
@@ -1298,10 +1593,12 @@ class TaskDownload:
             return None
 
         downloaders = refresh_downloaders(force=True)
+        override_names = {snapshot['pikpak_override'] for snapshot in pending_snapshots if snapshot['pikpak_override']}
         for engine_index, dl in enumerate(downloaders, 1):
             FeederUtil.cooperate()
             e_name = dl.get('name')
-            if not e_name or not dl.get('enabled', True):
+            key = str(e_name or '').strip().lower()
+            if not e_name or not TaskDownload._engine_enabled(dl, key if key in override_names else ''):
                 continue
 
             e_limit = DownloadUtil.get_queue_limit(dl)
@@ -1315,13 +1612,17 @@ class TaskDownload:
             if hasattr(engine_inst, 'get_status'):
                 try:
                     DownloadActivity.record('다운로드 작업 등록', f'엔진 목록 사전 조회 {engine_index}/{len(downloaders)} · 항목 검토 0/{total_items}건')
-                    remote_tasks, status_error = engine_inst.get_status()
-                    if FeederUtil.engine_auth_error(engine_inst, status_error, 'get_status'):
+                    if FeederUtil.disabled_engine_names([dl]):
+                        remote_tasks, status_error = engine_inst.get_status(resolve_paths=False)
+                    else:
+                        remote_tasks, status_error = engine_inst.get_status()
+                    if TaskDownload._engine_auth_error(engine_inst, status_error, 'get_status'):
                         refresh_downloaders(force=True)
                         continue
                     if status_error:
                         engine_errors[e_name] = DownloadUtil.log_engine_error(engine_inst, 'get_status · 신규 등록 대기', status_error)
                     if not status_error:
+                        engine_status_rows[e_name] = remote_tasks
                         task_map = {}
                         for t in remote_tasks:
                             FeederUtil.cooperate()
@@ -1357,123 +1658,306 @@ class TaskDownload:
         last_activity = time.monotonic()
         capacity_waiting = 0
         cd2_waiting = 0
-        for item_index, snapshot in enumerate(pending_snapshots, 1):
-            FeederUtil.cooperate()
-            if FeederUtil.is_download_paused():
-                return
-            chain = snapshot['priority_chain']
-            curr_idx = snapshot['current_engine_index']
-            if curr_idx < len(chain):
-                name = chain[curr_idx]
-                config = downloader_by_name(name) or {}
-                cached_engine = engine_instances.get(name)
-                limit = DownloadUtil.get_queue_limit(config)
-                protocol = 'ed2k' if str(snapshot['magnet']).lower().startswith('ed2k://') else 'magnet'
-                if (config.get('enabled', True) and cached_engine and
-                        getattr(TaskDownload._registration_context, 'vip_snapshots', {}).get(name, {}).get('state') not in ('not_vip', 'cutoff') and
-                        (name in full_engines or (limit > 0 and engine_in_progress_counts.get(name, 0) >= limit)) and
-                        protocol in getattr(cached_engine, 'SUPPORTED_PROTOCOLS', ['magnet']) and
-                        not engine_status_maps.get(name, {}).get(snapshot['target_hash'])):
-                    capacity_waiting += 1
-                    continue
-            if item_index == 1 or time.monotonic() - last_activity >= 3:
-                DownloadActivity.record('다운로드 작업 등록', f'검토 {item_index - 1}/{total_items}건 · 신규 등록 {registered_count}건 · 기존 연동 {linked_count}건 · 현재 작업 #{snapshot["id"]}')
-                last_activity = time.monotonic()
-            item_id = snapshot['id']
-            protected = pending_item(item_id)
-            if protected is None:
-                continue
-            protected_state = protected.upload_state or {}
-            source_owned = bool(protected.engine_task_id or protected.local_path or
-                    (protected_state.get('download_source') or {}).get('task_id') or
-                    any(protected_state.get(key) for key in ('worker', 'destination_snapshot', 'phase')))
-            chain = snapshot['priority_chain']
-            curr_idx = snapshot['current_engine_index']
+        def process_snapshot(item_index, snapshot):
+            nonlocal registered_count, linked_count, last_activity, capacity_waiting, cd2_waiting
+            while True:
+                FeederUtil.cooperate()
+                if FeederUtil.is_download_paused():
+                    return
+                chain = snapshot['priority_chain']
+                curr_idx = TaskDownload._registration_context.pending_indices.get(snapshot['id'], snapshot['current_engine_index'])
+                if curr_idx < len(chain):
+                    name = chain[curr_idx]
+                    config = downloader_by_name(name) or {}
+                    cached_engine = engine_instances.get(name)
+                    limit = DownloadUtil.get_queue_limit(config)
+                    protocol = 'ed2k' if str(snapshot['magnet']).lower().startswith('ed2k://') else 'magnet'
+                    if (not snapshot['source_owned'] and not snapshot['uncertain'] and not snapshot['normalize_pending'] and
+                            not any(engine_status_maps.get(other, {}).get(snapshot['target_hash']) for other in chain if other != name) and
+                            TaskDownload._engine_enabled(config, snapshot['pikpak_override']) and cached_engine and
+                            not (getattr(cached_engine, 'ENGINE_ID', '') == 'pikpak' and
+                                 str(config.get('cached_only', True)).lower() not in ('false', '0', 'off', 'no')) and
+                            getattr(TaskDownload._registration_context, 'vip_snapshots', {}).get(name, {}).get('state') not in ('not_vip', 'cutoff') and
+                            (name in full_engines or (limit > 0 and engine_in_progress_counts.get(name, 0) >= limit)) and
+                            protocol in getattr(cached_engine, 'SUPPORTED_PROTOCOLS', ['magnet']) and
+                            not engine_status_maps.get(name, {}).get(snapshot['target_hash'])):
+                        capacity_waiting += 1
+                        return
+                if item_index == 1 or time.monotonic() - last_activity >= 3:
+                    DownloadActivity.record('다운로드 작업 등록', f'검토 {item_index - 1}/{total_items}건 · 신규 등록 {registered_count}건 · 기존 연동 {linked_count}건 · 현재 작업 #{snapshot["id"]}')
+                    last_activity = time.monotonic()
+                item_id = snapshot['id']
+                protected = pending_item(item_id)
+                if protected is None:
+                    return
+                protected_state = protected.upload_state or {}
+                chain = snapshot['priority_chain']
+                curr_idx = TaskDownload._registration_context.pending_indices.get(snapshot['id'], snapshot['current_engine_index'])
 
-            if curr_idx >= len(chain):
-                if source_owned:
-                    continue
-                item = pending_item(item_id)
-                if not item:
-                    continue
-                item.status = 'failed'
-                item.error_message = TaskDownload._engine_chain_failure(item)
-                db.session.commit()
-                logger.warning('[DownloadDispatch] %s', item.error_message)
-                continue
+                if FeederUtil.transfer_destination_locked(protected):
+                    return
 
-            engine_name = chain[curr_idx]
-
-            downloader_cfg = downloader_by_name(engine_name)
-            if not downloader_cfg or not downloader_cfg.get('enabled', True):
-                setting = P.ModelSetting.get('download_skip_disabled_engines')
-                skip = str('True' if setting is None else setting).lower() in ('true', '1', 'on')
-                registration = protected_state.get('registration_wait') or {}
-                unconfirmed = (registration.get('engine') == engine_name and
-                               registration.get('index') == curr_idx and registration.get('uncertain'))
-                if not skip or source_owned or unconfirmed:
-                    continue
-                next_engine = next_available_engine(chain, curr_idx, snapshot['magnet'])
-                if next_engine is None:
-                    continue
-                curr_idx, engine_name, downloader_cfg = next_engine
-                item = pending_item(item_id)
-                if not item:
-                    continue
-                item.current_engine_index = curr_idx
-                db.session.commit()
-
-            engine_limit = DownloadUtil.get_queue_limit(downloader_cfg)
-            current_count = engine_in_progress_counts.get(engine_name, 0)
-
-            engine = engine_instances.get(engine_name)
-            if engine is None:
-                engine = DownloadUtil.create_engine(downloader_cfg)
-                if engine is not None:
-                    engine_instances[engine_name] = engine
-            if not engine:
-                continue
-
-            # 성공한 목록의 hash 대조만 기존 작업 연동과 접수 여부 확인에 사용한다.
-            target_hash_lower = snapshot['target_hash']
-            existing_task = engine_status_maps.get(engine_name, {}).get(target_hash_lower) if target_hash_lower else None
-
-            item = pending_item(item_id)
-            if not item:
-                continue
-            retry = (item.upload_state or {}).get('engine_retry') or {}
-            if retry.get('engine') == engine_name and retry.get('index') == curr_idx and retry.get('stage') != 'exhausted':
-                TaskDownload._retry_engine_error(item_id, engine, downloader_cfg, existing_task,
-                    engine_name in engine_status_maps and getattr(engine, 'status_list_complete', True))
-                refresh_downloaders(force=config_signature is None)
-                continue
-
-            # 모든 엔진 공통: 원격 엔진에 이미 존재하는 작업인 경우 표준 규격에 따라 연동/재시작
-            if existing_task:
-                if pending_item(item_id) is None:
-                    continue
-                existing_tid = str(existing_task.get('task_id') or existing_task.get('id') or '')
-                std_status = existing_task.get('status')
-
-                if std_status == 'error':
-                    TaskDownload._clear_registration_wait(item)
+                if protected.current_engine_index is not None or protected.current_engine_name is not None:
+                    protected.current_engine_index = None
+                    protected.current_engine_name = None
                     db.session.commit()
+                if snapshot['pin_engine'] and curr_idx == snapshot['current_engine_index'] and snapshot['pin_engine'] not in chain:
+                    protected.error_message = '기존 접수 엔진이 현재 체인에 없습니다. 원격 소유권 확인 필요'
+                    db.session.commit()
+                    return
+                deferred = (protected_state.get('deferred_remote_cleanup') or [])
+                if any(TaskDownload._probe_download_source(protected, entry.get('engine_name'),
+                        engine_instances.get(entry.get('engine_name')), engine_status_rows, engine_errors,
+                        task_id=entry.get('task_id') or '')[0] != 'absent' for entry in deferred):
+                    protected.error_message = '이전 원격 정리/소유권 확인 필요 · 기존 정리 기록 보존, 신규 등록 보류'
+                    db.session.commit()
+                    return
+
+                if curr_idx >= len(chain):
+                    item = pending_item(item_id)
+                    if not item:
+                        return
+                    item.status = 'failed'
+                    item.error_message = TaskDownload._engine_chain_failure(item)
+                    db.session.commit()
+                    logger.warning('[DownloadDispatch] %s', item.error_message)
+                    return
+
+                engine_name = (snapshot['pin_engine'] if curr_idx == snapshot['current_engine_index'] else None) or chain[curr_idx]
+
+                downloader_cfg = downloader_by_name(engine_name)
+                override = FeederUtil.pikpak_override_name(protected)
+                if not TaskDownload._engine_enabled(downloader_cfg, override):
+                    setting = P.ModelSetting.get('download_skip_disabled_engines')
+                    skip = str('True' if setting is None else setting).lower() in ('true', '1', 'on')
+                    registration = protected_state.get('registration_wait') or {}
+                    unconfirmed = (registration.get('engine') == engine_name and
+                                   (registration.get('uncertain') or registration.get('received_task_id')))
+                    retry = protected_state.get('engine_retry') or {}
+                    unconfirmed = unconfirmed or (retry.get('engine') == engine_name and
+                        (retry.get('stage') == 'uncertain' or retry.get('received_task_id')))
+                    if not skip or unconfirmed:
+                        item = pending_item(item_id)
+                        if item and unconfirmed:
+                            item.error_message = f'[{engine_name}] 비활성 엔진의 소스/접수 여부 확인 필요 · 재등록/폴백 보류'
+                            db.session.commit()
+                        return
+                    next_engine = next_available_engine(chain, curr_idx, snapshot['magnet'], override)
+                    if next_engine is None:
+                        return
+                    TaskDownload._registration_context.pending_indices[item_id] = next_engine[0]
+                    continue
+
+                engine_limit = DownloadUtil.get_queue_limit(downloader_cfg)
+                current_count = engine_in_progress_counts.get(engine_name, 0)
+
+                engine = engine_instances.get(engine_name)
+                if engine is None:
+                    engine = DownloadUtil.create_engine(downloader_cfg)
+                    if engine is not None:
+                        engine_instances[engine_name] = engine
+                if not engine:
+                    return
+
+                # 성공한 목록의 hash 대조만 기존 작업 연동과 접수 여부 확인에 사용한다.
+                target_hash_lower = snapshot['target_hash']
+                existing_task = engine_status_maps.get(engine_name, {}).get(target_hash_lower) if target_hash_lower else None
+
+                item = pending_item(item_id)
+                if not item:
+                    return
+                retry = (item.upload_state or {}).get('engine_retry') or {}
+                if retry.get('engine') == engine_name and retry.get('stage') != 'exhausted':
                     TaskDownload._retry_engine_error(item_id, engine, downloader_cfg, existing_task,
                         engine_name in engine_status_maps and getattr(engine, 'status_list_complete', True))
                     refresh_downloaders(force=config_signature is None)
+                    if TaskDownload._registration_context.pending_indices.get(item_id, curr_idx) > curr_idx:
+                        engine_status_maps.get(engine_name, {}).pop(snapshot['target_hash'], None)
+                        engine_status_rows[engine_name] = [row for row in engine_status_rows.get(engine_name, [])
+                            if str(row.get('hash') or '').lower() != snapshot['target_hash']]
+                        continue
+                    return
+
+                # 모든 엔진 공통: 원격 엔진에 이미 존재하는 작업인 경우 표준 규격에 따라 연동/재시작
+                if existing_task:
+                    if pending_item(item_id) is None:
+                        return
+                    std_status = existing_task.get('status')
+
+                    if std_status == 'error':
+                        TaskDownload._clear_registration_wait(item)
+                        db.session.commit()
+                        TaskDownload._retry_engine_error(item_id, engine, downloader_cfg, existing_task,
+                            engine_name in engine_status_maps and getattr(engine, 'status_list_complete', True))
+                        refresh_downloaders(force=config_signature is None)
+                        if TaskDownload._registration_context.pending_indices.get(item_id, curr_idx) > curr_idx:
+                            engine_status_maps.get(engine_name, {}).pop(snapshot['target_hash'], None)
+                            engine_status_rows[engine_name] = [row for row in engine_status_rows.get(engine_name, [])
+                                if str(row.get('hash') or '').lower() != snapshot['target_hash']]
+                            continue
+                        return
+                    item = pending_item(item_id)
+                    if item:
+                        task_id = str(existing_task.get('task_id') or existing_task.get('id') or '')
+                        previous = DownloadUtil.saved_source(item)
+                        same_source = previous.get('engine_name') == engine_name and str(previous.get('task_id') or '') == task_id
+                        profile = FeederUtil.get_item_profile(item) or {}
+                        upload_path = previous.get('upload_path', '') if same_source else FeederUtil.get_download_subpath(profile, engine_name, item)
+                        item.current_engine_name = engine_name
+                        item.current_engine_index = curr_idx
+                        item.engine_task_id = task_id
+                        item.local_path = existing_task.get('source_path') or None
+                        item.status = 'downloading'
+                        item.error_message = None
+                        item.remote_missing_since = None
+                        item.last_status_time = datetime.now()
+                        item.engine_added_time = item.engine_added_time or datetime.now()
+                        state = dict(item.upload_state or {})
+                        state.pop('registration_wait', None)
+                        state['download_source'] = dict(previous if same_source else {}, engine_name=engine_name,
+                            task_id=task_id, upload_path=upload_path,
+                            **{key: existing_task[key] for key in ('source_path', 'source_file_id', 'source_kind') if existing_task.get(key)})
+                        item.upload_state = state
+                        destination = FeederUtil.get_profile_destination(profile, engine_name, item)
+                        item.destination_type = destination.get('type') or ''
+                        item.gdrive_upload_path = destination.get('upload_path', '') if getattr(engine, 'ENGINE_ID', '') == 'pikpak' else upload_path
+                        item.gdrive_complete_path = destination.get('complete_path', '')
+                        item.gdrive_remote_id = destination.get('shared_drive_id') or ''
+                        db.session.commit()
+                        linked_count += 1
+                    return
+
+                wait = (item.upload_state or {}).get('registration_wait') or {}
+                if wait.get('engine') != engine_name:
+                    wait = {}
+                if wait.get('uncertain'):
+                    if (target_hash_lower and engine_name in engine_status_maps and
+                            getattr(engine, 'status_list_complete', True) and
+                            getattr(engine, 'REGISTRATION_HASH_LOOKUP', False)):
+                        wait = dict(wait, uncertain=False)
+                        item.upload_state = dict(item.upload_state or {}, registration_wait=wait)
+                        db.session.commit()
+                    else:
+                        TaskDownload._registration_wait(item, downloader_cfg,
+                            engine_errors.get(engine_name) or wait.get('last_error', '원격 접수 여부 확인 불가'), uncertain=True)
+                        return
+                if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                    vip = TaskDownload._registration_context.vip_snapshots.get(engine_name, {'state': 'unknown', 'reason': 'VIP 미확인'})
+                    message = engine.vip_summary(vip)
+                    if vip['state'] in ('not_vip', 'cutoff'):
+                        TaskDownload._clear_registration_wait(item)
+                        setting = P.ModelSetting.get('download_skip_disabled_engines')
+                        skip = str('True' if setting is None else setting).lower() in ('true', '1', 'on')
+                        next_engine = next_available_engine(chain, curr_idx, snapshot['magnet'], override) if skip else None
+                        if next_engine is not None:
+                            TaskDownload._set_pending_engine_index(item, next_engine[0])
+                            profile = FeederUtil.get_item_profile(item)
+                            next_dest = FeederUtil.get_profile_destination(profile, next_engine[1], item)
+                            item.destination_type = next_dest.get('type') or ''
+                        item.error_message = message
+                        db.session.commit()
+                        if next_engine is not None:
+                            continue
+                        return
+                    if vip['state'] == 'unknown':
+                        TaskDownload._registration_wait(item, downloader_cfg, message)
+                        return
+                if engine_name in engine_errors:
+                    if TaskDownload._registration_wait(item, downloader_cfg, engine_errors[engine_name]):
+                        TaskDownload._registration_fallback(item, engine_name, engine_errors[engine_name])
+                        continue
+                    return
+                if wait.get('next_check_at') and datetime.fromisoformat(wait['next_check_at']) > datetime.now():
+                    return
+
+                # 링크 프로토콜(ed2k vs magnet) 지원 여부 판별
+                is_ed2k = str(snapshot['magnet']).lower().startswith('ed2k://')
+                target_proto = "ed2k" if is_ed2k else "magnet"
+                supported_protos = getattr(engine, 'SUPPORTED_PROTOCOLS', ['magnet'])
+                if target_proto not in supported_protos:
+                    logger.debug(f"[DownloadDispatch] [{engine_name}] {target_proto} 프로토콜 미지원 -> 다음 순위 엔진으로 즉시 폴백: {snapshot['title']}")
+                    item = pending_item(item_id)
+                    if item:
+                        TaskDownload._set_pending_engine_index(item, curr_idx + 1)
                     continue
-                if std_status == 'completed':
-                    logger.info(f"[DownloadDispatch] [{engine_name}] 원격 엔진에 이미 완료 상태로 존재하는 작업 감지 -> 작업 연동: {snapshot['title']} (TaskID: {existing_tid})")
-                else:
-                    logger.info(f"[DownloadDispatch] [{engine_name}] 원격 엔진에 이미 진행 중인 작업 감지 -> 작업 연동: {snapshot['title']} (TaskID: {existing_tid})")
+
+                cache_before_capacity = (getattr(engine, 'ENGINE_ID', '') == 'pikpak' and
+                    str(downloader_cfg.get('cached_only', True)).lower() not in ('false', '0', 'off', 'no'))
+                if not cache_before_capacity and (engine_name in full_engines or (engine_limit > 0 and current_count >= engine_limit)):
+                    full_engines.add(engine_name)
+                    capacity_waiting += 1
+                    return
 
                 item = pending_item(item_id)
-                if item:
-                    registered_source = FeederUtil.get_download_source_subpath(item) if (
-                        item.current_engine_name == engine_name and str(item.engine_task_id) == str(existing_tid)) else None
+                if not item:
+                    return
+                profile = FeederUtil.get_item_profile(item)
+                dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, item)
+                destination_error = FeederUtil.validate_destination(dest_cfg)
+                if destination_error:
+                    item.error_message = destination_error
+                    db.session.commit()
+                    return
+                try:
+                    current_upload_path = FeederUtil.get_download_subpath(profile, engine_name, item)
+                except ValueError as exc:
+                    item.error_message = str(exc)
+                    db.session.commit()
+                    return
+
+                if pending_item(item_id) is None:
+                    return
+                if cache_before_capacity:
+                    cached, cache_reason = engine.cached_magnet(snapshot['magnet'])
+                    db.session.expire_all()
+                    item = pending_item(item_id)
+                    if item is None:
+                        return
+                    current_state = item.upload_state or {}
+                    if (item.engine_task_id or item.local_path or
+                            (current_state.get('download_source') or {}).get('task_id') or
+                            any(current_state.get(key) for key in ('worker', 'destination_snapshot', 'phase')) or
+                            (current_state.get('registration_wait') or {}).get('uncertain')):
+                        return
+                    if cached == 'miss':
+                        TaskDownload._registration_fallback(item, engine_name, cache_reason)
+                        continue
+                    if cached == 'unknown':
+                        TaskDownload._registration_wait(item, downloader_cfg, cache_reason)
+                        return
+                    if engine_name in full_engines or (engine_limit > 0 and current_count >= engine_limit):
+                        full_engines.add(engine_name)
+                        capacity_waiting += 1
+                        return
+                if not TaskDownload._admit_registration(downloader_cfg):
+                    cd2_waiting += 1
+                    return
+                if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                    TaskDownload._registration_wait(item, downloader_cfg, 'PikPak 등록 요청 접수 확인 중', uncertain=True)
+                success, task_id, err = DownloadUtil.add_magnet(
+                    engine,
+                    snapshot['magnet'],
+                    title=snapshot['title'],
+                    upload_path=current_upload_path,
+                    new_registration=True,
+                    vip_snapshot=TaskDownload._registration_context.vip_snapshots.get(engine_name)
+                )
+                db.session.expire_all()
+                item = pending_item(item_id)
+                if item is None:
+                    if success and task_id:
+                        if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                            received = SimpleNamespace(id=item_id, current_engine_name=engine_name,
+                                engine_task_id=task_id, infohash=target_hash_lower, upload_state={})
+                            engine.delete_task(task_id, item=received)
+                        else:
+                            engine.delete_task(task_id)
+                    return
+                if success:
                     item.status = 'downloading'
+                    item.current_engine_index = curr_idx
                     item.current_engine_name = engine_name
-                    item.engine_task_id = existing_tid
+                    item.engine_task_id = str(task_id)
                     item.engine_added_time = datetime.now()
                     item.source_unavailable_since = None
                     item.upload_retry_after = None
@@ -1481,191 +1965,70 @@ class TaskDownload:
                     item.last_status_time = datetime.now()
                     item.remote_missing_since = None
                     item.error_message = None
-                    TaskDownload._clear_registration_wait(item)
 
                     # 할당된 엔진의 개별 목적지 설정 즉시 반영
-                    profile = FeederUtil.get_item_profile(item) or {}
                     dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, item)
                     item.destination_type = dest_cfg.get('type') or ''
-                    item.gdrive_upload_path = registered_source if registered_source is not None else dest_cfg.get('upload_path', '')
+                    item.gdrive_upload_path = dest_cfg.get('upload_path', '') if getattr(engine, 'ENGINE_ID', '') == 'pikpak' else current_upload_path
                     item.gdrive_complete_path = dest_cfg.get('complete_path', '')
                     item.gdrive_remote_id = dest_cfg.get('shared_drive_id') or ''
 
-                    # 원격 조회에서 이미 집계된 작업의 연동은 신규 큐 슬롯을 소비하지 않는다.
-                    db.session.commit()
-                    linked_count += 1
-                continue
+                    state = dict(item.upload_state or {})
+                    state.pop('registration_wait', None)
+                    state['download_source'] = DownloadUtil.registration_source(engine, item, task_id, current_upload_path)
+                    item.upload_state = state
 
-            if source_owned:
-                continue
+                    engine_in_progress_counts[engine_name] = current_count + 1
+                    if target_hash_lower:
+                        engine_status_maps.setdefault(engine_name, {})[target_hash_lower] = {
+                            'task_id': str(task_id), 'hash': target_hash_lower, 'status': 'downloading'}
 
-            wait = (item.upload_state or {}).get('registration_wait') or {}
-            if wait.get('engine') != engine_name or wait.get('index') != curr_idx:
-                wait = {}
-            if wait.get('uncertain'):
-                if (target_hash_lower and engine_name in engine_status_maps and
-                        getattr(engine, 'status_list_complete', True) and
-                        getattr(engine, 'REGISTRATION_HASH_LOOKUP', False)):
-                    wait = dict(wait, uncertain=False)
-                    item.upload_state = dict(item.upload_state or {}, registration_wait=wait)
                     db.session.commit()
+                    registered_count += 1
+                    logger.info(f"[DownloadDispatch] [{engine_name}] 작업 추가 성공: {snapshot['title']} (TaskID: {task_id})")
                 else:
-                    TaskDownload._registration_wait(item, downloader_cfg,
-                        engine_errors.get(engine_name) or wait.get('last_error', '원격 접수 여부 확인 불가'), uncertain=True)
-                    continue
-            if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
-                vip = TaskDownload._registration_context.vip_snapshots.get(engine_name, {'state': 'unknown', 'reason': 'VIP 미확인'})
-                message = engine.vip_summary(vip)
-                if vip['state'] in ('not_vip', 'cutoff'):
-                    TaskDownload._clear_registration_wait(item)
-                    setting = P.ModelSetting.get('download_skip_disabled_engines')
-                    skip = str('True' if setting is None else setting).lower() in ('true', '1', 'on')
-                    next_engine = next_available_engine(chain, curr_idx, snapshot['magnet']) if skip else None
-                    if next_engine is not None:
-                        item.current_engine_index = next_engine[0]
-                        profile = FeederUtil.get_item_profile(item)
-                        next_dest = FeederUtil.get_profile_destination(profile, next_engine[1], item)
-                        item.destination_type = next_dest.get('type') or ''
-                    item.error_message = message
-                    db.session.commit()
-                    continue
-                if vip['state'] == 'unknown':
-                    TaskDownload._registration_wait(item, downloader_cfg, message)
-                    continue
-            if engine_name in engine_errors:
-                if TaskDownload._registration_wait(item, downloader_cfg, engine_errors[engine_name]):
-                    TaskDownload._registration_fallback(item, engine_name, engine_errors[engine_name])
-                continue
-            if wait.get('next_check_at') and datetime.fromisoformat(wait['next_check_at']) > datetime.now():
-                continue
+                    if TaskDownload._engine_auth_error(engine, err, 'add_magnet'):
+                        refresh_downloaders(force=True)
+                        item.error_message = '엔진 인증 오류 · 비활성 엔진 처리 대기'
+                        db.session.commit()
+                        return
+                    failure = DownloadUtil.registration_failure(engine, err)
+                    if getattr(engine, 'ENGINE_ID', '') == 'pikpak' and failure.get('not_submitted'):
+                        TaskDownload._clear_registration_wait(item)
+                    safe_err = DownloadUtil.engine_error_detail(engine, err, limit=None)
+                    err_str = TaskDownload._engine_retry_text(safe_err)
 
-            # 링크 프로토콜(ed2k vs magnet) 지원 여부 판별
-            is_ed2k = str(snapshot['magnet']).lower().startswith('ed2k://')
-            target_proto = "ed2k" if is_ed2k else "magnet"
-            supported_protos = getattr(engine, 'SUPPORTED_PROTOCOLS', ['magnet'])
-            if target_proto not in supported_protos:
-                logger.debug(f"[DownloadDispatch] [{engine_name}] {target_proto} 프로토콜 미지원 -> 다음 순위 엔진으로 즉시 폴백: {snapshot['title']}")
-                item = pending_item(item_id)
-                if item:
-                    item.current_engine_index = curr_idx + 1
-                    db.session.commit()
-                continue
-
-            if engine_name in full_engines or (engine_limit > 0 and current_count >= engine_limit):
-                full_engines.add(engine_name)
-                capacity_waiting += 1
-                continue
-
-            item = pending_item(item_id)
-            if not item:
-                continue
-            profile = FeederUtil.get_item_profile(item)
-            dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, item)
-            destination_error = FeederUtil.validate_destination(dest_cfg)
-            if destination_error:
-                item.error_message = destination_error
-                db.session.commit()
-                continue
-            try:
-                current_upload_path = FeederUtil.get_download_subpath(profile, engine_name, item)
-            except ValueError as exc:
-                item.error_message = str(exc)
-                db.session.commit()
-                continue
-
-            if pending_item(item_id) is None:
-                continue
-            if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
-                cached, cache_reason = engine.cached_magnet(snapshot['magnet'])
-                db.session.expire_all()
-                item = pending_item(item_id)
-                if item is None or (item.current_engine_index or 0) != curr_idx:
-                    continue
-                current_state = item.upload_state or {}
-                if (item.engine_task_id or item.local_path or
-                        (current_state.get('download_source') or {}).get('task_id') or
-                        any(current_state.get(key) for key in ('worker', 'destination_snapshot', 'phase')) or
-                        (current_state.get('registration_wait') or {}).get('uncertain')):
-                    continue
-                if cached == 'miss':
-                    TaskDownload._registration_fallback(item, engine_name, cache_reason)
-                    continue
-                if cached == 'unknown':
-                    TaskDownload._registration_wait(item, downloader_cfg, cache_reason)
-                    continue
-            if not TaskDownload._admit_registration(downloader_cfg):
-                cd2_waiting += 1
-                continue
-            success, task_id, err = DownloadUtil.add_magnet(
-                engine,
-                snapshot['magnet'],
-                title=snapshot['title'],
-                upload_path=current_upload_path,
-                new_registration=True,
-                vip_snapshot=TaskDownload._registration_context.vip_snapshots.get(engine_name)
-            )
-            db.session.expire_all()
-            item = pending_item(item_id)
-            if item is None:
-                if success and task_id:
-                    engine.delete_task(task_id)
-                continue
-            if success:
-                item.status = 'downloading'
-                item.current_engine_name = engine_name
-                item.engine_task_id = str(task_id)
-                item.engine_added_time = datetime.now()
-                item.source_unavailable_since = None
-                item.upload_retry_after = None
-                item.transfer_error_type = None
-                item.last_status_time = datetime.now()
-                item.remote_missing_since = None
-                item.error_message = None
-                
-                # 할당된 엔진의 개별 목적지 설정 즉시 반영
-                dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, item)
-                item.destination_type = dest_cfg.get('type') or ''
-                item.gdrive_upload_path = current_upload_path
-                item.gdrive_complete_path = dest_cfg.get('complete_path', '')
-                item.gdrive_remote_id = dest_cfg.get('shared_drive_id') or ''
-
-                state = dict(item.upload_state or {})
-                state.pop('registration_wait', None)
-                state['download_source'] = {'engine_name': engine_name, 'task_id': str(task_id),
-                                            'upload_path': current_upload_path}
-                item.upload_state = state
-
-                engine_in_progress_counts[engine_name] = current_count + 1
-                if target_hash_lower:
-                    engine_status_maps.setdefault(engine_name, {})[target_hash_lower] = {
-                        'task_id': str(task_id), 'hash': target_hash_lower, 'status': 'downloading'}
-
-                db.session.commit()
-                registered_count += 1
-                logger.info(f"[DownloadDispatch] [{engine_name}] 작업 추가 성공: {snapshot['title']} (TaskID: {task_id})")
-            else:
-                if FeederUtil.engine_auth_error(engine, err, 'add_magnet'):
-                    refresh_downloaders(force=True)
-                    item.error_message = '엔진 인증 오류 · 비활성 엔진 처리 대기'
-                    db.session.commit()
-                    continue
-                failure = DownloadUtil.registration_failure(engine, err)
-                safe_err = DownloadUtil.engine_error_detail(engine, err)
-                err_str = TaskDownload._engine_retry_text(safe_err)
-
-                if failure['kind'] == 'queue':
-                    full_engines.add(engine_name)
-                    item.error_message = f"[{engine_name}] 큐 한도 도달 대기: {err_str}"
-                    db.session.commit()
-                    logger.info(f"[DownloadDispatch] [{engine_name}] 원격 엔진 활성 한도 도달 ({err_str}) -> 신규 추가 일시 중단 및 대기열(pending) 유지: {snapshot['title']}")
-                elif failure['kind'] == 'permanent':
-                    TaskDownload._registration_fallback(item, engine_name, safe_err)
-                else:
-                    engine_errors[engine_name] = safe_err
-                    expired = TaskDownload._registration_wait(item, downloader_cfg, safe_err,
-                        uncertain=not failure.get('not_submitted', False))
-                    if expired:
+                    if failure['kind'] == 'queue':
+                        full_engines.add(engine_name)
+                        item.error_message = f"[{engine_name}] 큐 한도 도달 대기: {err_str}"
+                        db.session.commit()
+                        logger.info(f"[DownloadDispatch] [{engine_name}] 원격 엔진 활성 한도 도달 ({err_str}) -> 신규 추가 일시 중단 및 대기열(pending) 유지: {snapshot['title']}")
+                    elif failure['kind'] == 'permanent':
                         TaskDownload._registration_fallback(item, engine_name, safe_err)
+                        continue
+                    else:
+                        engine_errors[engine_name] = safe_err
+                        expired = TaskDownload._registration_wait(item, downloader_cfg, safe_err,
+                            uncertain=not failure.get('not_submitted', False))
+                        if getattr(engine, 'ENGINE_ID', '') == 'pikpak' and getattr(engine, '_registration_received_task_id', None):
+                            waiting = dict((item.upload_state or {}).get('registration_wait') or {},
+                                           received_task_id=engine._registration_received_task_id)
+                            item.upload_state = dict(item.upload_state or {}, registration_wait=waiting)
+                            db.session.commit()
+                        if expired:
+                            TaskDownload._registration_fallback(item, engine_name, safe_err)
+                            continue
+                        return
+
+                return
+
+        for item_index, snapshot in enumerate(pending_snapshots, 1):
+            if FeederUtil.is_download_paused():
+                return
+            if snapshot['id'] in TaskDownload._registration_context.checked_pending:
+                continue
+            process_snapshot(item_index, snapshot)
+            TaskDownload._registration_context.checked_pending.add(snapshot['id'])
 
         db.session.commit()
         if capacity_waiting:
@@ -1763,10 +2126,15 @@ class TaskDownload:
     def _poll_active_downloads_scoped():
         from .util_block import DownloadBlock
         now = datetime.now()
-        enabled_downloaders = [d for d in FeederUtil.get_downloaders() if d.get('enabled', True)]
+        downloaders = FeederUtil.get_downloaders()
+        disabled_names = FeederUtil.disabled_engine_names(downloaders)
+        query = TaskDownload._selected_query(db.session.query(ModelDownload)).filter_by(status='downloading')
         if FeederUtil.single_download_id() is not None:
             selected = db.session.get(ModelDownload, FeederUtil.single_download_id())
-            enabled_downloaders = [d for d in enabled_downloaders if selected and d.get('name') == selected.current_engine_name]
+            downloaders = [d for d in downloaders if selected and d.get('name') == selected.current_engine_name]
+        override_names = TaskDownload._pikpak_override_names(query, downloaders)
+        unavailable = disabled_names - override_names
+        enabled_downloaders = [d for d in downloaders if str(d.get('name') or '').strip().lower() not in unavailable]
         if not enabled_downloaders:
             return
 
@@ -1784,12 +2152,18 @@ class TaskDownload:
                 continue
 
             # 해당 엔진에 할당된 downloading 작업 조회 (엔진별 독립 조회)
-            engine_items = (
-                TaskDownload._selected_query(db.session.query(ModelDownload))
-                .filter_by(status='downloading', current_engine_name=engine_name)
-                .order_by(ModelDownload.id.asc())
-                .all()
-            )
+            scoped_override = engine_name.strip().lower() in disabled_names
+            engine_query = query.filter_by(current_engine_name=engine_name)
+            if scoped_override:
+                engine_query = engine_query.filter(TaskDownload._pikpak_override_expr() == engine_name.strip().lower())
+            engine_items = engine_query.order_by(ModelDownload.id.asc()).all()
+            status_options = {}
+            if scoped_override:
+                task_ids = [task_id for item in engine_items if (task_id := DownloadUtil.pikpak_task_id(engine, item))]
+                if not task_ids:
+                    db.session.rollback()
+                    continue
+                status_options = {'task_ids': task_ids, 'resolve_paths': False}
 
             # 원격 상태 조회가 DB의 활성 읽기 트랜잭션을 기다리지 않도록 조회 종료
             db.session.rollback()
@@ -1797,13 +2171,13 @@ class TaskDownload:
                 continue
             DownloadActivity.record('다운로더 상태 확인', f'{engine_name} 원격 목록 조회 중 · 할당된 작업 {len(engine_items)}건')
             try:
-                status_list, err = engine.get_status()
+                status_list, err = DownloadUtil.engine_status(engine, **status_options)
             except Exception as exc:
                 status_list, err = [], DownloadUtil.log_engine_error(engine, 'get_status',
                     f'{type(exc).__name__}: {exc}')
             DownloadActivity.record('다운로더 상태 확인', f'{engine_name} 원격 목록 조회 ' + ('실패' if err else f'완료 · 수신 {len(status_list)}건'), 'warning' if err else 'info')
             if err:
-                FeederUtil.engine_auth_error(engine, err, 'get_status')
+                TaskDownload._engine_auth_error(engine, err, 'get_status')
                 DownloadUtil.log_engine_error(engine, 'get_status · 상태 재확인 대기', err)
                 err = TaskDownload._engine_retry_text(err)
                 logger.warning(f"[DownloadPoll] [{engine_name}] 상태 조회 실패: {err}")
@@ -1813,39 +2187,37 @@ class TaskDownload:
                 db.session.commit()
                 continue
 
-            if any(FeederUtil.engine_auth_error(engine, row.get('error') or row.get('error_message'), 'task_status')
+            if any(TaskDownload._engine_auth_error(engine, row.get('error') or row.get('error_message'), 'task_status')
                    for row in status_list if row.get('status') == 'error'):
                 continue
 
-            # 클라우드 마운트 엔진(CD2): 완료 작업이 위치한 임시 업로드 서브폴더만 특정하여 캐시 선제 갱신
-            if (engine_name == 'cd2' or getattr(engine, 'OUTPUT_TYPE', '') == 'cloud_storage') and hasattr(engine, 'refresh_cache'):
-                if any(s.get('status') == 'completed' for s in status_list):
-                    refreshed_vpaths = set()
-                    for it_chk in DownloadActivity.track('다운로더 상태 확인', engine_items, '캐시 검토', engine_name):
-                        FeederUtil.cooperate()
-                        p_chk = FeederUtil.get_item_profile(it_chk) or {}
-                        d_chk = FeederUtil.get_profile_destination(p_chk, engine_name, it_chk)
-                        u_sub = FeederUtil.get_download_source_subpath(it_chk, d_chk.get('upload_path') or '').strip('/\\')
-                        target_vpath = f"{engine.vpath}/{u_sub}".rstrip('/') if u_sub else engine.vpath
-                        if target_vpath not in refreshed_vpaths:
-                            refreshed_vpaths.add(target_vpath)
-                            DownloadActivity.record('다운로더 상태 확인', f'{engine_name} 완료 작업 폴더 캐시 갱신 중 · {len(refreshed_vpaths)}번째 경로')
-                            engine.refresh_cache(path=target_vpath)
-
             status_map_by_tid = {str(s.get('task_id')): s for s in status_list if s.get('task_id')}
             status_map_by_hash = {str(s.get('hash')).lower(): s for s in status_list if s.get('hash')}
+            cd2_completed = {}
+            if downloader_cfg.get('engine_type') == 'cd2':
+                for item in engine_items:
+                    row = (TaskDownload._cd2_legacy_completed(item, engine_name) or
+                           status_map_by_tid.get(str(item.engine_task_id)) or
+                           status_map_by_hash.get(str(item.infohash or '').lower()))
+                    if row and row.get('status') == 'completed':
+                        cd2_completed[item.id] = row
+                TaskDownload._refresh_cd2_completed(engine, downloader_cfg,
+                    [(item, cd2_completed[item.id]) for item in engine_items if item.id in cd2_completed])
 
             # 모든 엔진 공통:
             # - Feeder DB에서 이미 완료(completed)된 작업은 원격 상태(완료/에러)와 무관하게 원격 엔진에서 삭제 정리
             # - Feeder DB에서 이미 다른 엔진으로 이관된 작업의 에러 잔여물도 원격 엔진에서 삭제 정리
             all_remote_hashes = [s.get('hash').lower() for s in status_list if s.get('hash')]
             all_remote_tids = [str(s.get('task_id')) for s in status_list if s.get('task_id')]
-            deferred_protected, deferred_targets = TaskDownload._poll_deferred_remote_cleanup(engine_name, engine, status_list)
+            deferred_protected, deferred_targets = (set(), set()) if scoped_override else TaskDownload._poll_deferred_remote_cleanup(
+                engine_name, engine, status_list)
 
             # Confirmed history entries retain ownership-checked cleanup on partial lists.
             # Error retry/re-registration separately requires complete lists in _retry_engine_error().
-            if FeederUtil.single_download_id() is None and (all_remote_hashes or all_remote_tids):
-                done_or_migrated_rows = db.session.query(
+            is_pikpak = getattr(engine, 'ENGINE_ID', '') == 'pikpak'
+            if (FeederUtil.single_download_id() is None and
+                    (deferred_targets if is_pikpak else all_remote_hashes or all_remote_tids)):
+                done_or_migrated_rows = [] if is_pikpak else db.session.query(
                     ModelDownload.infohash,
                     ModelDownload.engine_task_id,
                     ModelDownload.status,
@@ -1941,11 +2313,20 @@ class TaskDownload:
                     db.session.rollback()
                     continue
                 db.session.refresh(it)
-                if it.status != 'downloading':
+                if it.status != 'downloading' or (scoped_override and FeederUtil.item_engine_disabled(it)):
                     continue
-                matched_status = status_map_by_tid.get(str(it.engine_task_id))
-                if not matched_status and it.infohash:
-                    matched_status = status_map_by_hash.get(str(it.infohash).lower())
+                if is_pikpak:
+                    task_id = DownloadUtil.pikpak_task_id(engine, it)
+                    candidates = [row for row in status_list if task_id and str(row.get('task_id')) == task_id]
+                    if len(candidates) != 1 or DownloadUtil.match_download_source(engine, it, candidates[0]) is not True:
+                        it.error_message = 'PikPak 저장 작업 ID/원본 확인 대기'
+                        continue
+                    matched_status = candidates[0]
+                    it.error_message = None
+                else:
+                    matched_status = cd2_completed.get(it.id) or status_map_by_tid.get(str(it.engine_task_id))
+                    if not matched_status and it.infohash:
+                        matched_status = status_map_by_hash.get(str(it.infohash).lower())
 
                 if not matched_status:
                     retry = (it.upload_state or {}).get('engine_retry') or {}
@@ -1991,148 +2372,7 @@ class TaskDownload:
                     it.local_path = src_path
 
                 if std_status == 'completed':
-                    source_path = matched_status.get('source_path', '')
-                    if downloader_cfg.get('engine_type') in ('pikpak', 'alldebrid') and not source_path:
-                        it.error_message = ('PikPak' if downloader_cfg.get('engine_type') == 'pikpak' else 'AllDebrid') + ' 다운로드 완료 · 파일 경로 확인 대기: ' + (
-                            matched_status.get('error_message') or '다음 상태 확인에서 다시 조회합니다.')
-                        db.session.commit()
-                        continue
-                    if (it.error_message or '').startswith(('PikPak 다운로드 완료 · 파일 경로 확인 대기:', 'AllDebrid 다운로드 완료 · 파일 경로 확인 대기:')):
-                        it.error_message = None
-                    it.local_path = source_path
-
-                    # 원격 엔진이 보고한 실제 원본 파일명 보존
-                    raw_engine_name = matched_status.get('filename') or fname or it.file_name or ''
-
-                    DownloadUtil.reserve_output_folder(it, raw_engine_name)
-                    if FileDedup.check(it):
-                        continue
-
-                    profile = FeederUtil.get_item_profile(it) or {}
-                    dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, it)
-                    direct_cd2 = bool(hasattr(engine, 'direct_worker_enabled') and
-                                      engine.direct_worker_enabled(dest_cfg.get('type')))
-                    if direct_cd2:
-                        try:
-                            source_path = engine.direct_source(raw_engine_name, FeederUtil.get_download_source_subpath(it, dest_cfg.get('upload_path') or ''))
-                            it.local_path = source_path
-                        except Exception:
-                            it.error_message = 'CD2 직접 전송 경로 조회 실패: 다음 상태 확인에서 다시 조회합니다.'
-                            continue
-
-                    # 직접 URL 워커 이외의 CD2 경로는 기존 FUSE 실물 확인을 유지한다.
-                    if not direct_cd2 and (engine_name == 'cd2' or getattr(engine, 'OUTPUT_TYPE', '') == 'cloud_storage'):
-                        base_mount_root = engine.get_local_mount_path() if hasattr(engine, 'get_local_mount_path') else DownloadUtil.get_local_root(downloader_cfg)
-
-                        profile = FeederUtil.get_item_profile(it) or {}
-                        dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, it)
-                        upload_sub = FeederUtil.get_download_source_subpath(it, dest_cfg.get('upload_path') or '').strip('/\\')
-                        search_roots = []
-                        if base_mount_root:
-                            if upload_sub:
-                                search_roots.append(os.path.join(base_mount_root, upload_sub))
-                            search_roots.append(base_mount_root)
-
-                        target_search_name = raw_engine_name or it.file_name or it.title or ''
-                        matched_real_path = ""
-
-                        for search_dir in search_roots:
-                            FeederUtil.cooperate()
-                            if not os.path.exists(search_dir):
-                                continue
-
-                            if it.local_path and os.path.exists(it.local_path):
-                                matched_real_path = it.local_path
-                                break
-
-                            search_candidates = []
-                            for candidate in [raw_engine_name, it.file_name, it.title]:
-                                FeederUtil.cooperate()
-                                if candidate and candidate not in search_candidates:
-                                    search_candidates.append(candidate)
-
-                            for candidate in search_candidates:
-                                FeederUtil.cooperate()
-                                direct_path = os.path.join(search_dir, candidate)
-                                if os.path.exists(direct_path):
-                                    matched_real_path = direct_path
-                                    break
-
-                            if not matched_real_path:
-                                try:
-                                    entries = os.listdir(search_dir)
-                                    for candidate in search_candidates:
-                                        FeederUtil.cooperate()
-                                        if candidate in entries:
-                                            matched_real_path = os.path.join(search_dir, candidate)
-                                            break
-                                except Exception:
-                                    pass
-
-                            if matched_real_path:
-                                break
-
-                        if not matched_real_path:
-                            logger.debug(f"[DownloadPoll] [{engine_name}] 115 완료 감지 -> 마운트 경로 파일 출현 대기 중: {target_search_name}")
-                            continue
-
-                        # 실물 파일이 확인된 경우 실제 경로 및 용량 매핑
-                        it.local_path = matched_real_path
-                        source_path = matched_real_path
-                        if os.path.isfile(matched_real_path):
-                            it.file_size = os.path.getsize(matched_real_path)
-                        else:
-                            it.file_size = FeederUtil.directory_size(matched_real_path)
-                        logger.info(f"[DownloadPoll] [{engine_name}] 마운트 실물 파일 확인 완료 ({target_search_name}, {FeederUtil.format_bytes(it.file_size)}) -> 인계 준비")
-
-                    profile = FeederUtil.get_item_profile(it) or {}
-                    dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, it)
-                    dest_type = dest_cfg.get('type') or ''
-                    it.destination_type = dest_type
-                    it.gdrive_upload_path = dest_cfg.get('upload_path', '')
-                    it.gdrive_complete_path = dest_cfg.get('complete_path', '')
-                    it.gdrive_remote_id = dest_cfg.get('shared_drive_id') or P.ModelSetting.get('download_shared_drive_id') or ''
-
-                    transporter = DownloadUtil.get_transporter(dest_type)
-                    is_relay_dest = bool(transporter and getattr(transporter, 'IS_RELAY_HANDLER', False))
-                    is_remote_src = not os.path.exists(source_path) and (':' in source_path or source_path.startswith(('http://', 'https://')))
-
-                    # 로컬 스테이징 사용 여부 계층 판별: 개별 프로필 오버라이드 -> 전역 DB 설정 -> 기본값 True
-                    profile_settings = dict(profile)
-                    profile_settings.update(dest_cfg)
-                    use_local_staging = FeederUtil.resolve_setting(
-                        'use_local_staging',
-                        profile_settings,
-                        downloader_cfg,
-                        P.ModelSetting.get_bool('download_use_local_staging') if P.ModelSetting else True,
-                        True
-                    )
-                    use_local_staging = str(use_local_staging).lower() in ['true', 'on', '1']
-                    if transporter and getattr(transporter, 'FORCE_REMOTE_SOURCE', False):
-                        use_local_staging = False
-
-                    if is_relay_dest:
-                        it.status = 'pending_relay'
-                        transporter.transport(it, source_path, dest_cfg)
-                        logger.info(f"[DownloadPoll] [{engine_name}] 완료 확인 -> 원격 릴레이 대기열({it.status}) 인계: {it.title}")
-                    elif is_remote_src and not use_local_staging:
-                        # 로컬 스테이징 미사용(다이렉트 스트리밍 모드)
-                        it.status = 'downloaded'
-                        logger.info(f"[DownloadPoll] [{engine_name}] 완료 확인 -> 다이렉트(무스테이징) 전송 대기열 인계: {it.title}")
-                    elif is_remote_src and use_local_staging:
-                        it.status = 'pending_local_staging'
-                        logger.info(f"[DownloadPoll] [{engine_name}] 원격 완료 확인 -> 로컬 스테이징 대기열 인계: {it.title}")
-                    else:
-                        it.status = 'downloaded'
-                        logger.info(f"[DownloadPoll] [{engine_name}] 다운로드 완료 확인 (이송 대기): {it.title}")
-
-                    if DownloadBlock.stopped(it.id):
-                        db.session.rollback()
-                        continue
-                    state = dict(it.upload_state or {})
-                    state.pop('engine_retry', None)
-                    it.upload_state = state
-                    db.session.commit()
+                    TaskDownload._handoff_remote_completed(it, engine, downloader_cfg, matched_status)
                 else:
                     # 타임아웃 판정 시점 계산 (누락 시 현재 시각 기준 방어)
                     added_time = it.engine_added_time or it.created_time or now
@@ -2144,17 +2384,10 @@ class TaskDownload:
                     elif is_timed_out and getattr(engine, 'status_list_complete', True):
                         # 엔진 설정 타임아웃이 초과된 경우에만 유일하게 차순위 엔진으로 폴백
                         logger.warning(f"[DownloadPoll] [{engine_name}] 지연 제한시간({stalled_hours}시간) 초과 감지 -> 다음 엔진 폴백: {it.title}")
-                        try:
-                            engine.delete_task(it.engine_task_id)
-                        except Exception:
-                            pass
-
-                        if DownloadBlock.stopped(it.id):
-                            db.session.rollback()
+                        if not TaskDownload.release_download_source(it, engine):
                             continue
-                        it.current_engine_index = (it.current_engine_index or 0) + 1
-                        it.status = 'pending'
-                        it.engine_task_id = None
+                        TaskDownload._set_pending_engine_index(it, TaskDownload._pending_engine_index(it, engine_name) + 1)
+                        FeederUtil.reset_download_attempt(it)
                         it.error_message = f"[{engine_name}] 지연 제한시간({stalled_hours}시간) 초과"
                         db.session.commit()
 
@@ -2164,20 +2397,261 @@ class TaskDownload:
         db.session.commit()
 
     @staticmethod
+    def _cd2_legacy_completed(item, engine_name):
+        """기존 완료 증거는 연결된 작업에서 한 번 소비하고 새 체크포인트는 만들지 않는다."""
+        evidence = (item.upload_state or {}).get('cd2_remote_completed') or {}
+        if (evidence.get('engine_name') == engine_name and
+                str(evidence.get('task_id')) == str(item.engine_task_id) and
+                (not evidence.get('hash') or evidence['hash'] == str(item.infohash or '').lower())):
+            return dict(evidence, status='completed', statusCode=2)
+        return None
+
+    @staticmethod
+    def _cd2_source_folder(item, engine, row):
+        """캐시 갱신과 완료 원본 확인에 등록 당시의 같은 폴더를 사용한다."""
+        profile = FeederUtil.get_item_profile(item) or {}
+        dest = FeederUtil.get_profile_destination(profile, item.current_engine_name, item)
+        sub = (FeederUtil.get_download_source_subpath(item, dest.get('upload_path') or '') or '').strip('/\\')
+        source = (item.upload_state or {}).get('download_source') or {}
+        folder = row.get('virtual_folder') if not source else ''
+        if folder and folder.startswith(engine.vpath.rstrip('/') + '/'):
+            sub = folder[len(engine.vpath.rstrip('/')) + 1:]
+        else:
+            folder = '/'.join(p for p in (engine.vpath.rstrip('/'), sub) if p)
+        return sub, folder
+
+    @staticmethod
+    def _refresh_cd2_completed(engine, config, completed_items, refreshed_paths=None):
+        """WebDAV로 인계할 완료 원본의 폴더만 묶음 내 한 번 갱신한다."""
+        if config.get('engine_type') != 'cd2':
+            return
+        from .util_block import DownloadBlock
+        refreshed_paths = set() if refreshed_paths is None else refreshed_paths
+        for item, row in completed_items:
+            if (item.status not in ('downloading', 'pending') or DownloadBlock.stopped(item.id) or
+                    FeederUtil.transfer_destination_locked(item)):
+                continue
+            if DownloadUtil.direct_url_enabled(engine, item):
+                continue
+            _, folder = TaskDownload._cd2_source_folder(item, engine, row)
+            if folder not in refreshed_paths:
+                refreshed_paths.add(folder)
+                DownloadActivity.record('다운로더 상태 확인', f"{config['name']} 완료 원본 폴더 캐시 갱신 · {len(refreshed_paths)}번째 경로")
+                engine.refresh_cache(path=folder)
+
+    @staticmethod
+    def _handoff_remote_completed(it, engine, downloader_cfg, matched_status, handoff_only=False):
+        """공용 완료 후처리. 일괄 모드는 신규 릴레이/업로드 실행 없이 단계만 인계한다."""
+        from .util_block import DownloadBlock
+        engine_name = downloader_cfg.get('name')
+        is_cd2 = downloader_cfg.get('engine_type') == 'cd2'
+        fname = matched_status.get('filename') or it.file_name
+        fsize = matched_status.get('file_size') or it.file_size
+        direct_url = DownloadUtil.direct_url_enabled(engine, it)
+        if direct_url and getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+            try:
+                source = engine.completed_url_source(matched_status, it)
+                it.upload_state = dict(it.upload_state or {}, download_source=source)
+            except Exception as exc:
+                it.error_message = 'PikPak 다운로드 완료 · 결과물 귀속 확인 대기: ' + DownloadUtil.engine_error_detail(engine, exc)
+                return False
+        if not direct_url and getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+            try:
+                meta, verified_path = engine.verified_completed_source(matched_status, it)
+                matched_status = dict(matched_status, source_path=verified_path, filename=meta['name'],
+                                      file_size=int(meta.get('size') or fsize or 0))
+                state = dict(it.upload_state or {})
+                state['download_source'] = dict(DownloadUtil.saved_source(it), engine_name=engine_name,
+                    task_id=str(matched_status['task_id']), source_file_id=str(meta['id']), source_kind=meta['kind'])
+                it.upload_state = state
+            except Exception as exc:
+                it.local_path = None
+                it.error_message = 'PikPak 다운로드 완료 · 결과물 귀속 확인 대기: ' + DownloadUtil.engine_error_detail(engine, exc)
+                return False
+        source_path = matched_status.get('source_path', '')
+        if direct_url and not is_cd2:
+            source_path = DownloadUtil.direct_source_key(engine, it, matched_status)
+        elif not is_cd2 and not source_path and hasattr(engine, 'resolved_source'):
+            source_path = engine.resolved_source(it.engine_task_id, it.infohash)
+        if not direct_url and downloader_cfg.get('engine_type') in ('pikpak', 'alldebrid') and not source_path:
+            it.error_message = ('PikPak' if downloader_cfg.get('engine_type') == 'pikpak' else 'AllDebrid') + ' 다운로드 완료 · 파일 경로 확인 대기: ' + (
+                matched_status.get('error_message') or '다음 상태 확인에서 다시 조회합니다.')
+            db.session.commit()
+            return False
+        if (it.error_message or '').startswith(('PikPak 다운로드 완료 · 파일 경로 확인 대기:',
+                'PikPak 다운로드 완료 · 결과물 귀속 확인 대기:', 'PikPak 전송 전 등록/결과물 귀속 확인 대기:',
+                'AllDebrid 다운로드 완료 · 파일 경로 확인 대기:')):
+            it.error_message = None
+        if is_cd2:
+            it.file_name, it.file_size = fname, fsize
+            it.last_status_time = datetime.now()
+            it.remote_missing_since = None
+            if not it.engine_task_id and matched_status.get('task_id'):
+                it.engine_task_id = str(matched_status['task_id'])
+            sub, _ = TaskDownload._cd2_source_folder(it, engine, matched_status)
+            try:
+                logical = DownloadUtil.record_cd2_source(it, engine, fname, sub)
+                source_path = logical if direct_url else engine.webdav_source(logical)
+            except Exception as exc:
+                DownloadUtil.log_engine_error(engine, f'CD2 완료 경로 확인 · 작업 #{it.id}', exc)
+                it.error_message = 'CD2 완료 원본 경로 확인 대기: 등록한 가상 경로와 Rclone 리모트명을 확인해주세요.'
+                if handoff_only:
+                    db.session.commit()
+                return False
+        it.local_path = source_path
+
+        # 원격 엔진이 보고한 실제 원본 파일명 보존
+        raw_engine_name = matched_status.get('filename') or fname or it.file_name or ''
+
+        if handoff_only:
+            DownloadUtil.reserve_output_folder(it, raw_engine_name, commit=False)
+        else:
+            DownloadUtil.reserve_output_folder(it, raw_engine_name)
+        if not handoff_only and FileDedup.check(it):
+            return False
+
+        if not is_cd2 and not handoff_only and (engine_name == 'cd2' or getattr(engine, 'OUTPUT_TYPE', '') == 'cloud_storage'):
+            base_mount_root = engine.get_local_mount_path() if hasattr(engine, 'get_local_mount_path') else DownloadUtil.get_local_root(downloader_cfg)
+
+            profile = FeederUtil.get_item_profile(it) or {}
+            dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, it)
+            upload_sub = FeederUtil.get_download_source_subpath(it, dest_cfg.get('upload_path') or '').strip('/\\')
+            search_roots = []
+            if base_mount_root:
+                if upload_sub:
+                    search_roots.append(os.path.join(base_mount_root, upload_sub))
+                search_roots.append(base_mount_root)
+
+            target_search_name = raw_engine_name or it.file_name or it.title or ''
+            matched_real_path = ""
+
+            for search_dir in search_roots:
+                FeederUtil.cooperate()
+                if not os.path.exists(search_dir):
+                    continue
+
+                if it.local_path and os.path.exists(it.local_path):
+                    matched_real_path = it.local_path
+                    break
+
+                search_candidates = []
+                for candidate in [raw_engine_name, it.file_name, it.title]:
+                    FeederUtil.cooperate()
+                    if candidate and candidate not in search_candidates:
+                        search_candidates.append(candidate)
+
+                for candidate in search_candidates:
+                    FeederUtil.cooperate()
+                    direct_path = os.path.join(search_dir, candidate)
+                    if os.path.exists(direct_path):
+                        matched_real_path = direct_path
+                        break
+
+                if not matched_real_path:
+                    try:
+                        entries = os.listdir(search_dir)
+                        for candidate in search_candidates:
+                            FeederUtil.cooperate()
+                            if candidate in entries:
+                                matched_real_path = os.path.join(search_dir, candidate)
+                                break
+                    except Exception:
+                        pass
+
+                if matched_real_path:
+                    break
+
+            if not matched_real_path:
+                logger.debug(f"[DownloadPoll] [{engine_name}] 115 완료 감지 -> 마운트 경로 파일 출현 대기 중: {target_search_name}")
+                return False
+
+            # 실물 파일이 확인된 경우 실제 경로 및 용량 매핑
+            it.local_path = matched_real_path
+            source_path = matched_real_path
+            if os.path.isfile(matched_real_path):
+                it.file_size = os.path.getsize(matched_real_path)
+            else:
+                it.file_size = FeederUtil.directory_size(matched_real_path)
+            logger.info(f"[DownloadPoll] [{engine_name}] 마운트 실물 파일 확인 완료 ({target_search_name}, {FeederUtil.format_bytes(it.file_size)}) -> 인계 준비")
+
+        profile = FeederUtil.get_item_profile(it) or {}
+        dest_cfg = FeederUtil.get_profile_destination(profile, engine_name, it)
+        dest_type = dest_cfg.get('type') or ''
+        it.destination_type = dest_type
+        it.gdrive_upload_path = dest_cfg.get('upload_path', '')
+        it.gdrive_complete_path = dest_cfg.get('complete_path', '')
+        it.gdrive_remote_id = dest_cfg.get('shared_drive_id') or P.ModelSetting.get('download_shared_drive_id') or ''
+
+        transporter = DownloadUtil.get_transporter(dest_type)
+        is_relay_dest = bool(transporter and getattr(transporter, 'IS_RELAY_HANDLER', False))
+        is_remote_src = is_cd2 or (not os.path.exists(source_path) and (':' in source_path or source_path.startswith(('http://', 'https://'))))
+
+        # 로컬 스테이징 사용 여부 계층 판별: 개별 프로필 오버라이드 -> 전역 DB 설정 -> 기본값 True
+        profile_settings = dict(profile)
+        profile_settings.update(dest_cfg)
+        use_local_staging = FeederUtil.resolve_setting(
+            'use_local_staging',
+            profile_settings,
+            downloader_cfg,
+            P.ModelSetting.get_bool('download_use_local_staging') if P.ModelSetting else True,
+            True
+        )
+        use_local_staging = str(use_local_staging).lower() in ['true', 'on', '1']
+        if is_cd2 and dest_type == 'local':
+            use_local_staging = os.path.isabs((dest_cfg.get('complete_path') or dest_cfg.get('target_folder') or '').strip())
+        if transporter and getattr(transporter, 'FORCE_REMOTE_SOURCE', False):
+            use_local_staging = False
+
+        if handoff_only:
+            if FileDedup.check(it):
+                return it.status == 'completed'
+
+        if is_relay_dest and handoff_only:
+            it.status = 'downloaded'
+        elif is_relay_dest:
+            it.status = 'pending_relay'
+            transporter.transport(it, source_path, dest_cfg)
+            logger.info(f"[DownloadPoll] [{engine_name}] 완료 확인 -> 원격 릴레이 대기열({it.status}) 인계: {it.title}")
+        elif is_remote_src and not use_local_staging:
+            # 로컬 스테이징 미사용(다이렉트 스트리밍 모드)
+            it.status = 'downloaded'
+            logger.info(f"[DownloadPoll] [{engine_name}] 완료 확인 -> 다이렉트(무스테이징) 전송 대기열 인계: {it.title}")
+        elif is_remote_src and use_local_staging:
+            it.status = 'pending_local_staging'
+            logger.info(f"[DownloadPoll] [{engine_name}] 원격 완료 확인 -> 로컬 스테이징 대기열 인계: {it.title}")
+        else:
+            it.status = 'downloaded'
+            logger.info(f"[DownloadPoll] [{engine_name}] 다운로드 완료 확인 (이송 대기): {it.title}")
+
+        if DownloadBlock.stopped(it.id):
+            db.session.rollback()
+            return False
+        state = dict(it.upload_state or {})
+        state.pop('engine_retry', None)
+        if is_cd2:
+            state.pop('cd2_remote_completed', None)
+            if (it.error_message or '').startswith('CD2 '):
+                it.error_message = None
+        it.upload_state = state
+        db.session.commit()
+        return True
+
+    @staticmethod
     def _get_upload_queue_state(staging_root=None, disabled_names=None):
         """스테이징·업로드 상태와 잔여 로컬 버퍼를 작업 ID 기준으로 합산한다."""
         try:
             limit = max(0, P.ModelSetting.get_int('download_max_staging_items'))
         except Exception:
             limit = 10
-        disabled_names = FeederUtil.disabled_engine_names() if disabled_names is None else disabled_names
-        occupied = {item_id for (item_id,) in TaskDownload._enabled_engine_query(db.session.query(ModelDownload.id), disabled_names).filter(
+        downloaders = FeederUtil.get_downloaders() if disabled_names is None or disabled_names else []
+        disabled_names = FeederUtil.disabled_engine_names(downloaders) if disabled_names is None else disabled_names
+        occupied = {item_id for (item_id,) in TaskDownload._enabled_engine_query(db.session.query(ModelDownload.id), disabled_names, downloaders).filter(
             ModelDownload.status.in_(['local_staging', 'pending_upload', 'uploading'])
         ).all()}
         if staging_root is None:
             staging_root = FeederUtil.get_local_staging_root()
         root_prefix = os.path.abspath(staging_root).rstrip(os.sep) + os.sep
-        staging_paths = TaskDownload._enabled_engine_query(db.session.query(ModelDownload.id, ModelDownload.local_path), disabled_names).filter(
+        staging_paths = TaskDownload._enabled_engine_query(db.session.query(ModelDownload.id, ModelDownload.local_path), disabled_names, downloaders).filter(
             ModelDownload.status != 'upload_held',
             ModelDownload.local_path.startswith(root_prefix, autoescape=True)
         ).all()
@@ -2205,12 +2679,14 @@ class TaskDownload:
     def _apply_pikpak_vip_hold(statuses, phase, downloaders):
         """실행 시작의 단일 판정으로 시작 전 작업만 보류하고 원래 상태를 복원한다."""
         snapshots = getattr(TaskDownload._registration_context, 'vip_snapshots', {})
+        disabled_names = FeederUtil.disabled_engine_names(downloaders)
         for config in downloaders:
-            if config.get('engine_type') != 'pikpak' or not config.get('enabled', True):
+            if config.get('engine_type') != 'pikpak':
                 continue
-            rows = TaskDownload._selected_query(db.session.query(ModelDownload)).filter(
+            query = TaskDownload._selected_query(db.session.query(ModelDownload)).filter(
                 ModelDownload.current_engine_name == config['name'],
-                ModelDownload.status.in_(list(statuses) + ['upload_held'])).all()
+                ModelDownload.status.in_(list(statuses) + ['upload_held']))
+            rows = TaskDownload._enabled_engine_query(query, disabled_names, downloaders).all()
             candidates = []
             for item in rows:
                 state = item.upload_state or {}
@@ -2246,7 +2722,7 @@ class TaskDownload:
         downloaders = FeederUtil.get_downloaders()
         disabled_engines = FeederUtil.disabled_engine_names(downloaders)
         # 이전 비정상 종료로 멈춘 고아 local_staging 작업을 pending_local_staging으로 자동 복구
-        stuck_staging = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines).filter_by(status='local_staging').all()
+        stuck_staging = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines, downloaders).filter_by(status='local_staging').all()
         if stuck_staging:
             for s_it in stuck_staging:
                 FeederUtil.cooperate()
@@ -2258,7 +2734,7 @@ class TaskDownload:
         # 로컬 스테이징 기본 루트 디렉터리 준비
         staging_root = FeederUtil.get_local_staging_root()
 
-        query = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines).filter(ModelDownload.status == 'pending_local_staging')
+        query = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines, downloaders).filter(ModelDownload.status == 'pending_local_staging')
         TaskDownload._expire_source_failures(query, downloaders)
         queue_limit, occupied = TaskDownload._get_upload_queue_state(staging_root, disabled_engines)
         if queue_limit > 0 and len(occupied) >= queue_limit:
@@ -2275,9 +2751,9 @@ class TaskDownload:
 
         if queue_limit > 0:
             slots_available = queue_limit - len(occupied)
-            items = query.order_by(ModelDownload.id.asc()).limit(slots_available).all()
+            items = query.order_by(TaskDownload._pikpak_priority(), ModelDownload.id.asc()).limit(slots_available).all()
         else:
-            items = query.order_by(ModelDownload.id.asc()).all()
+            items = query.order_by(TaskDownload._pikpak_priority(), ModelDownload.id.asc()).all()
 
         if RemoteWorker.reserves_ad():
             # 같은 AD 계정의 파일 데이터를 홈 서버와 원격 서버에서 동시에 받지 않는다.
@@ -2317,12 +2793,21 @@ class TaskDownload:
                     target_item.error_message = 'AllDebrid 원본 경로 확인 대기'
                     db.session.commit()
                     return
+                if not DownloadUtil.ensure_pikpak_source(target_item):
+                    return
+                rclone_conf = P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path', '')
+                error = DownloadUtil.prepare_cd2_source(target_item, host_conf=rclone_conf, staging=True)
+                if error:
+                    target_item.error_message = error
+                    db.session.commit()
+                    return
                 target_item.status = 'local_staging'
                 db.session.commit()
 
                 src_path = target_item.local_path
                 raw_name = target_item.file_name or f"item_{target_item.id}"
-                is_single_file = DownloadUtil.is_single_file(raw_name, src_path)
+                is_directory = DownloadUtil.saved_source(target_item).get('cd2_is_directory')
+                is_single_file = not is_directory if is_directory is not None else DownloadUtil.is_single_file(raw_name, src_path)
                 profile = FeederUtil.get_item_profile(target_item)
                 target_folder_name = DownloadUtil.reserve_output_folder(target_item, raw_name)
 
@@ -2359,7 +2844,6 @@ class TaskDownload:
 
                 logger.info(f"[LocalStaging] 다운로드 시작: {staging_path}/{target_folder_name} (명령: {rclone_cmd_type})")
 
-                rclone_conf = P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path', '')
                 cmd = ["rclone", rclone_cmd_type, src_path, dest_download_path]
                 if rclone_conf:
                     cmd.extend(["--config", rclone_conf])
@@ -2385,7 +2869,7 @@ class TaskDownload:
                         watchdog_timeout=300
                     )
                     if not success:
-                        logger.error(f"[LocalStaging] Rclone 다운로드 실패: {out.strip()[:200]}")
+                        logger.error(f"[LocalStaging] Rclone 다운로드 실패: {out}")
                 except Exception as ex:
                     logger.error(f"[LocalStaging] Rclone 실행 예외 ({target_folder_name}): {ex}")
                     success = False
@@ -2393,6 +2877,9 @@ class TaskDownload:
                 # 다운로드 종료 후 다시 세션을 열어 최종 상태만 원자적으로 갱신하고 즉시 닫기
                 with F.app.app_context():
                     it_update = db.session.query(ModelDownload).filter_by(id=target_item_id).first()
+                    if UploadUtil.transfer_stopped(target_item_id):
+                        db.session.remove()
+                        return
                     if FeederUtil.item_engine_disabled(it_update):
                         db.session.remove()
                         return
@@ -2435,12 +2922,13 @@ class TaskDownload:
             try:
                 future.result()
             except Exception as th_err:
-                logger.error(f"[LocalStaging] 워커 스레드 예외 (ID: {item_id}): {th_err}")
+                logger.error('[LocalStaging] 워커 스레드 예외 (ID: %s) %s: %s', item_id,
+                    type(th_err).__name__, str(th_err))
                 with F.app.app_context():
                     failed_item = db.session.query(ModelDownload).filter_by(id=item_id).first()
                     if failed_item and failed_item.status == 'local_staging' and not FeederUtil.item_engine_disabled(failed_item):
                         failed_item.status = 'pending_local_staging'
-                        failed_item.error_message = f"로컬 스테이징 워커 예외: {str(th_err)[:150]}"
+                        failed_item.error_message = f"로컬 스테이징 워커 예외: {str(th_err)}"
                         TaskDownload.failed_ids_in_session.add(item_id)
                         db.session.commit()
                     db.session.remove()
@@ -2448,8 +2936,9 @@ class TaskDownload:
     @staticmethod
     def _route_candidate_ids(query, queue_limit, occupied):
         """목적지 문맥별로 분류하고 새 슬롯이 필요한 후보만 잔여 수만큼 고른다."""
+        order = (TaskDownload._pikpak_priority(), ModelDownload.id.asc())
         if queue_limit <= 0:
-            return [row[0] for row in query.with_entities(ModelDownload.id).order_by(ModelDownload.id.asc()).all()], 0
+            return [row[0] for row in query.with_entities(ModelDownload.id).order_by(*order).all()], 0
         import json
         from sqlalchemy import cast, String
         columns = (ModelDownload.feed_name, ModelDownload.current_engine_name, ModelDownload.current_engine_index,
@@ -2472,23 +2961,23 @@ class TaskDownload:
                 # 문맥을 확정하지 못하면 실제 항목의 기존 목적지 해석 경로를 보존한다.
                 continue
         if not queue_groups:
-            return [row[0] for row in query.with_entities(ModelDownload.id).order_by(ModelDownload.id.asc()).all()], 0
+            return [row[0] for row in query.with_entities(ModelDownload.id).order_by(*order).all()], 0
         needs_slot = and_(func.coalesce(or_(*queue_groups), False), ~ModelDownload.id.in_(occupied))
         new_count = query.filter(needs_slot).count()
         slots = max(0, queue_limit - len(occupied))
-        admitted = [row[0] for row in query.with_entities(ModelDownload.id).filter(needs_slot).order_by(
-            ModelDownload.id.asc()).limit(slots).all()] if slots else []
+        admitted = [row[0] for row in query.with_entities(ModelDownload.id).filter(needs_slot).order_by(*order).limit(slots).all()] if slots else []
         eligible = query.filter(or_(~needs_slot, ModelDownload.id.in_(admitted)))
-        return [row[0] for row in eligible.with_entities(ModelDownload.id).order_by(ModelDownload.id.asc()).all()], new_count - len(admitted)
+        return [row[0] for row in eligible.with_entities(ModelDownload.id).order_by(*order).all()], new_count - len(admitted)
 
     @staticmethod
     def route_completed_downloads(wait_summaries=None):
         if FeederUtil.is_download_paused():
             return
-        disabled_engines = FeederUtil.disabled_engine_names()
-        TaskDownload._apply_pikpak_vip_hold(('downloaded', 'waiting_transporter'), 'route', FeederUtil.get_downloaders())
+        downloaders = FeederUtil.get_downloaders()
+        disabled_engines = FeederUtil.disabled_engine_names(downloaders)
+        TaskDownload._apply_pikpak_vip_hold(('downloaded', 'waiting_transporter'), 'route', downloaders)
         queue_limit, occupied = TaskDownload._get_upload_queue_state(disabled_names=disabled_engines)
-        query = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines).filter(ModelDownload.status.in_(['downloaded', 'waiting_transporter']))
+        query = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines, downloaders).filter(ModelDownload.status.in_(['downloaded', 'waiting_transporter']))
         item_ids, deferred = TaskDownload._route_candidate_ids(query, queue_limit, occupied)
         db.session.rollback()
         db.session.remove()
@@ -2543,14 +3032,33 @@ class TaskDownload:
             profile = FeederUtil.get_item_profile(item) or {}
             dest_cfg = FeederUtil.get_profile_destination(profile, item.current_engine_name, item)
             dest_type = dest_cfg.get('type') or ''
+            downloader_cfg = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
+            is_cd2 = downloader_cfg.get('engine_type') == 'cd2'
+            complete_path = (dest_cfg.get('complete_path') or dest_cfg.get('target_folder') or '').strip() if dest_type == 'local' else ''
+            if is_cd2:
+                if complete_path and not os.path.isabs(complete_path):
+                    item.error_message = 'CD2 로컬 이동에는 최종 완료 절대 경로가 필요합니다.'
+                    db.session.commit()
+                    continue
+                error = DownloadUtil.prepare_cd2_source(item)
+                if error:
+                    item.error_message = error
+                    db.session.commit()
+                    continue
+                source_path = item.local_path
+                stage_source = bool(complete_path) or (dest_type in ('gdrive_rotation', 'rclone_simple') and
+                    FeederUtil.get_upload_options(profile, item.current_engine_name, item)['use_local_staging'])
+                if stage_source and not os.path.isabs(source_path):
+                    item.status = 'pending_local_staging'
+                    db.session.commit()
+                    continue
+                db.session.commit()
             DownloadUtil.reserve_output_folder(item)
             title = item.title
 
             # 로컬 단순 경로 이동: '/'로 시작하면 시스템 절대경로로 직접 처리, 상대경로인 경우에만 엔진 로컬 루트와 결합
             if dest_type == 'local' and item.current_engine_name:
-                downloader_cfg = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
-                local_root = DownloadUtil.get_local_root(downloader_cfg)
-                complete_path = (dest_cfg.get('complete_path') or dest_cfg.get('target_folder') or '').strip()
+                local_root = '' if is_cd2 else DownloadUtil.get_local_root(downloader_cfg)
                 if complete_path:
                     dest_cfg = dict(dest_cfg)
                     if complete_path.startswith('/'):
@@ -2607,6 +3115,8 @@ class TaskDownload:
                 moved_path = getattr(item, 'local_path', source_path)
                 db.session.remove()
                 item = db.session.query(ModelDownload).filter_by(id=item_id).first()
+                if UploadUtil.transfer_stopped(item_id):
+                    continue
                 if not item or item.status not in ['downloaded', 'waiting_transporter']:
                     continue
                 item.destination_type = dest_type
@@ -2647,7 +3157,7 @@ class TaskDownload:
         downloaders = FeederUtil.get_downloaders()
         disabled_engines = FeederUtil.disabled_engine_names(downloaders)
         # 이전 비정상 종료로 멈춘 uploading 작업을 pending_upload로 자동 복구
-        stuck_uploads = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines).filter_by(status='uploading').all()
+        stuck_uploads = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines, downloaders).filter_by(status='uploading').all()
         if stuck_uploads:
             for u_it in stuck_uploads:
                 FeederUtil.cooperate()
@@ -2657,7 +3167,7 @@ class TaskDownload:
         TaskDownload._apply_pikpak_vip_hold(('pending_upload',), 'upload', downloaders)
 
         # 현재 세션에서 실패한 항목은 쿼리에서 안전하게 제외하고, 미시도 작업을 우선 정렬
-        query = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines).filter(ModelDownload.status == 'pending_upload')
+        query = TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines, downloaders).filter(ModelDownload.status == 'pending_upload')
         TaskDownload._expire_source_failures(query, downloaders)
         if FeederUtil.single_download_id() is None:
             query = query.filter(or_(ModelDownload.upload_retry_after.is_(None),
@@ -2666,7 +3176,7 @@ class TaskDownload:
             query = query.filter(~ModelDownload.id.in_(list(TaskDownload.failed_ids_in_session)))
 
         # 최근 실패한 작업은 뒤로 미루고, 한 번도 실패하지 않은 대기 작업을 1순위로 조회
-        items = query.order_by(ModelDownload.last_status_time.asc().nullsfirst(), ModelDownload.id.asc()).all()
+        items = query.order_by(TaskDownload._pikpak_priority(), ModelDownload.last_status_time.asc().nullsfirst(), ModelDownload.id.asc()).all()
         def destination_type(item):
             if (item.upload_state or {}).get('worker'):
                 return 'remote_worker'
@@ -2687,7 +3197,7 @@ class TaskDownload:
         item_ids.sort(key=lambda item_id: not bool(remote_items.get(item_id) and
             remote_items[item_id].get('submission') not in ('new', 'rejected')))
         existing_jobs = []
-        for item in TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines).filter(
+        for item in TaskDownload._enabled_engine_query(TaskDownload._selected_query(db.session.query(ModelDownload)), disabled_engines, downloaders).filter(
                 ModelDownload.status.in_(['pending_upload', 'uploading']), ModelDownload.upload_state.isnot(None)).all():
             remote = (item.upload_state or {}).get('worker') or {}
             if remote and not remote.get('settled') and remote.get('submission') not in ('new', 'rejected'):
@@ -2761,11 +3271,7 @@ class TaskDownload:
                         break
 
         def record_defer(current):
-            reason = redact_log(current.error_message or '사유 미기록',
-                                (P.ModelSetting.get('download_worker_token'),), limit=4000)
-            reason = re.sub(r'\b[A-Za-z][A-Za-z0-9_-]*:[^\s,;]+', '[원격 경로 숨김]', reason)
-            reason = re.sub(r'(?<![\w])(?:/[^\s,;]+|[A-Za-z]:[\\/][^\s,;]+)', '[경로 숨김]', reason)
-            reason = ' '.join(reason.split())[:220]
+            reason = str(current.error_message or '사유 미기록')
             receipt = current.remote_submission()
             suffix = '원격 작업 상태 재확인 중' if receipt else '다음 실행에서 재확인'
             if suffix not in reason:
@@ -2798,30 +3304,26 @@ class TaskDownload:
             if remote.get('settled') and state.get('phase') in ('uploaded', 'shared_incoming', 'moved'):
                 return True
             client = None
+            probe_origin = ()
             try:
                 client = RemoteWorker.client(remote.get('endpoint'))
                 # 이미 접수됐거나 응답이 유실된 작업은 업데이트 중에도 조회·정산한다.
-                session_id = P.ModelSetting.get('download_worker_session_id')
-                if (remote and remote.get('submission') not in ('new', 'rejected') and
-                        (RemoteWorker._sessions.get(client.endpoint) == session_id or
-                         (remote.get('payload') or {}).get('session_id') == session_id)):
+                if remote and remote.get('submission') not in ('new', 'rejected'):
                     return True
                 if client.endpoint in waiting_endpoints:
                     return False
                 cached = RemoteWorker._readiness.get(client.endpoint)
                 if cached and time.monotonic() < cached['after']:
-                    raise WorkerError(cached['message'], cached['status'], cached['code'])
+                    raise RemoteWorker.cached_wait_error(cached)
                 for existing_id, existing in existing_jobs:
                     if existing_id in checked_jobs or existing_id in active_upload_ids() or existing.get('endpoint') != client.endpoint:
                         continue
-                    if (RemoteWorker._sessions.get(client.endpoint) != session_id and
-                            (existing.get('payload') or {}).get('session_id') != session_id):
-                        # 이전 실행의 404·취소·정산은 세션 전환 절차에서 확인한다.
-                        continue
-                    if RemoteWorker.pending_job(existing_id, existing) is None:
+                    probe = RemoteWorker.pending_job(existing_id, existing)
+                    if probe is None:
                         checked_jobs.add(existing_id)
                         reconcile_pending.pop(existing_id, None)
                         continue
+                    probe_origin = (existing_id, probe.current_engine_name)
                     db.session.remove()
                     job = client.job(existing['job_id'])
                     if job is None:
@@ -2830,9 +3332,10 @@ class TaskDownload:
                             reconcile_pending.pop(existing_id, None)
                             continue
                         raise RemoteWorker.wait_for_worker(client,
-                            WorkerError('기존 원격 작업의 접수 여부 확인 대기', 404, 'missing_job'), existing_id)
+                            WorkerError('기존 원격 작업의 접수 여부 확인 대기', 404, 'missing_job'), *probe_origin)
                     RemoteWorker._validate_job(existing, job)
                     checked_jobs.add(existing_id)
+                probe_origin = ()
                 with RemoteWorker._submit_lock:
                     RemoteWorker.submission_ready(client, manager)
                 return True
@@ -2840,10 +3343,10 @@ class TaskDownload:
                 if client is None:
                     # 잘못된 접속 설정도 항목마다 실패 기록을 남기지 않는다.
                     client = SimpleNamespace(endpoint='(워커 연결 설정 확인 필요)')
-                    exc = WorkerError(str(exc), code='configuration')
+                    exc = WorkerError(str(exc), exc.status, 'configuration')
                 cached = RemoteWorker._readiness.get(client.endpoint)
-                if not cached or time.monotonic() >= cached['after']:
-                    RemoteWorker.wait_for_worker(client, exc)
+                if not getattr(exc, 'worker_wait_recorded', False) or not cached or time.monotonic() >= cached['after']:
+                    RemoteWorker.wait_for_worker(client, exc, *probe_origin, preserve_wait=True)
                 if exc.code in ('auth', 'configuration', 'update_failed'):
                     waiting_endpoints.add(client.endpoint)
                     return False
@@ -2869,9 +3372,10 @@ class TaskDownload:
                         return False
                     now = time.monotonic()
                     if deadline is not None and now >= deadline:
-                        timeout = WorkerError('원격 워커 대기 시간 초과', result.get('status'), 'wait_timeout')
+                        timeout = WorkerError(result['raw_error'], result.get('status'), 'wait_timeout')
                         timeout.wait_code = result['code']
                         timeout.wait_item_id = result.get('item_id')
+                        timeout.wait_engine_name = result.get('engine_name')
                         raise timeout
                     if now >= result['after']:
                         break
@@ -2975,7 +3479,7 @@ class TaskDownload:
                 or_(ModelDownload.last_move_attempt_time.is_(None), ModelDownload.last_move_attempt_time < one_hour_ago,
                     FeederUtil.single_download_id() is not None)
             )
-            .with_entities(ModelDownload.id).order_by(ModelDownload.id.asc()).all()
+            .with_entities(ModelDownload.id).order_by(TaskDownload._pikpak_priority(), ModelDownload.id.asc()).all()
         )]
         if not item_ids:
             return
@@ -3030,10 +3534,11 @@ class TaskDownload:
         if FeederUtil.is_download_paused():
             return
         try:
-            disabled_engines = FeederUtil.disabled_engine_names()
-            query = TaskDownload._enabled_engine_query(db.session.query(ModelDownload), disabled_engines)
+            downloaders = FeederUtil.get_downloaders()
+            disabled_engines = FeederUtil.disabled_engine_names(downloaders)
+            query = TaskDownload._enabled_engine_query(db.session.query(ModelDownload), disabled_engines, downloaders)
             busy_count = query.filter_by(status='relay_transferring').count()
-            pending_items = query.filter_by(status='pending_relay').all()
+            pending_items = query.filter_by(status='pending_relay').order_by(TaskDownload._pikpak_priority(), ModelDownload.id.asc()).all()
 
             if not pending_items and busy_count == 0:
                 return

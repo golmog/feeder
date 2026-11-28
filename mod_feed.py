@@ -388,5 +388,5 @@ class ModuleFeed(PluginModuleBase):
                 logger.error(f"[{self.name}] feed db auto delete 에러: {e}")
                 db.session.rollback()
 
-        logger.info(f"[{self.name}] 정기 피드 동기화 및 XML 파일 갱신 스케줄러 실행")
+        logger.debug(f"[{self.name}] 정기 피드 동기화 및 XML 파일 갱신 스케줄러 실행")
         self.start_celery(TaskFeedBase.start, None, "scheduler")

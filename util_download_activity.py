@@ -32,14 +32,14 @@ class DownloadActivity:
 
     @classmethod
     def record(cls, stage, message, level='info'):
-        """진행 설명과 인증 정보를 제거한 오류를 화면에 전달한다."""
+        """진행 설명과 오류 원문을 화면에 전달한다."""
         try:
             connection = cls._connect()
             try:
                 with connection:
                     connection.execute(
                         'INSERT INTO activity (timestamp, stage, message, level) VALUES (?, ?, ?, ?)',
-                        (time.time(), str(stage)[:40], str(message).replace('\n', ' ')[:500],
+                        (time.time(), str(stage), str(message),
                          level if level in ('info', 'warning', 'error') else 'info'))
                     connection.execute('''DELETE FROM activity WHERE id <= (
                         SELECT id FROM activity ORDER BY id DESC LIMIT 1 OFFSET ?

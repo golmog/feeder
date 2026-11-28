@@ -150,11 +150,26 @@ class FileDedup:
                 item.video_manifest = dict(manifest, duplicate_of=original.id, stored=False)
                 item.status = 'completed'
                 item.completed_time = datetime.now()
-                item.error_message = (f'중복 · 전송 생략 (기존 #{original.id}) · 원폴더명·영상 크기 조합 기준(파일 해시 미검증) 판정입니다. '
-                                      '새 목적지에는 파일을 복사하지 않았습니다.')
+                item.error_message = (f'작업 #{item.id}: 기존 완료 작업 #{original.id}와 중복'
+                                      '(다운로드 링크는 다르지만 크기 일치)으로 업로드 생략')
                 db.session.commit()
-                DownloadActivity.record('중복 전송 생략', f'작업 #{item.id} · {item.error_message}', 'warning')
-                logger.info('[FileDedup] 작업 #%s: %s', item.id, item.error_message)
+                DownloadActivity.record('중복 전송 생략', item.error_message, 'warning')
+                logger.info('[FileDedup] %s', item.error_message)
+                cleanup = f'작업 #{item.id}: 마그넷 삭제'
+                remote_id = f'(AD 작업 ID: {task_id})'
+                try:
+                    delete_remote = P.ModelSetting.get('download_duplicate_delete_remote')
+                    if str(delete_remote).strip().lower() != 'false':
+                        engine = DownloadUtil.create_engine(config) if task_id else None
+                        if engine and engine.delete_task(task_id):
+                            logger.info('[FileDedup] 작업 #%s · AD 원격 작업 %s 삭제 완료', item.id, task_id)
+                            DownloadActivity.record('AD 원격 정리', f'{cleanup} 완료 {remote_id}', 'info')
+                        else:
+                            logger.warning('[FileDedup] 작업 #%s · AD 원격 작업 %s 삭제 실패', item.id, task_id)
+                            DownloadActivity.record('AD 원격 정리', f'{cleanup} 실패 {remote_id}', 'warning')
+                except Exception as exc:
+                    logger.warning('[FileDedup] 작업 #%s · AD 원격 작업 %s 삭제 실패: %s', item.id, task_id, exc)
+                    DownloadActivity.record('AD 원격 정리', f'{cleanup} 실패 {remote_id}', 'warning')
                 return True
             return False
         except Exception:

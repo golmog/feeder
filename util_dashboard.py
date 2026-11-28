@@ -11,11 +11,11 @@ import zlib
 from datetime import datetime, timedelta
 
 from sqlalchemy import and_, func, or_
-from .setup import F, P, db
+from .setup import F, P, db, logger
 from .model_download import ModelDownload, ModelDownloadStat
 from .util_base import FeederUtil
 from .util_download import DownloadUtil
-from .worker.rclone_logging import redact_log
+
 
 
 TRANSFER_STAGES = {'uploading': 'pending_upload', 'local_staging': 'pending_local_staging',
@@ -100,6 +100,7 @@ class EngineStatusCache:
             for row in rows:
                 identity = str(row['task_id']) if row.get('task_id') else str(row['hash']).lower()
                 item = {k: row.get(k) for k in ('task_id', 'hash', 'filename', 'source_path', 'status')}
+                item.update({key: row[key] for key in ('raw_status', 'statusCode', 'phase', 'state', 'error_message', 'error', 'message', 'details') if key in row})
                 for field in ('file_size', 'downloaded_bytes', 'download_speed', 'progress'):
                     value = row.get(field, 0)
                     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
@@ -113,7 +114,7 @@ class EngineStatusCache:
                                 and type(done) in (int, float) and math.isfinite(done) and 0 <= done <= size else None)
                 item['sort_progress'] = progress
                 for field in ('task_id', 'hash', 'filename', 'source_path', 'status'):
-                    item[field] = redact_log(item[field] or '', limit=2000)
+                    item[field] = str(item[field] or '')
                 item['last_seen_at'] = now
                 clean[identity] = item
             with self.lock:
@@ -123,14 +124,15 @@ class EngineStatusCache:
                 if not complete:
                     clean = dict(record['items'], **clean)
                 record.update(items=clean, state='ready' if complete else 'stale', complete=bool(complete),
-                              last_success_at=now, error_type=None, after=now + 30)
+                              last_success_at=now, error_type=None, error_message=None, after=now + 30)
         except Exception as exc:
+            logger.warning('[EngineCache] 엔진 %s: %s: %s', config.get('name'), type(exc).__name__, exc)
             with self.lock:
                 record = self.records.get(key)
                 if record and record['fingerprint'] == fingerprint:
                     busy = isinstance(exc, EngineBusy)
                     record.update(state='stale' if record['items'] else 'loading' if busy else 'error',
-                                  complete=False, error_type='refresh_in_other_process' if busy else type(exc).__name__,
+                                  complete=False, error_type='refresh_in_other_process' if busy else type(exc).__name__, error_message=str(exc),
                                   after=self.clock() + (5 if busy else 45))
         finally:
             with self.lock:
@@ -146,6 +148,8 @@ class EngineStatusCache:
             for record in self.records.values():
                 data = {key: record[key] for key in ('engine_key', 'engine_name', 'state', 'complete',
                         'last_success_at', 'last_attempt_at', 'error_type')}
+                if record.get('error_message') is not None:
+                    data['error_message'] = record['error_message']
                 data['config_revision'] = record['fingerprint']
                 if record['inflight']:
                     data['state'] = 'loading'
@@ -222,14 +226,35 @@ class Dashboard:
             if isinstance(value, datetime):
                 result[key] = (value.isoformat(timespec='microseconds') if key in ('last_status_time', 'upload_retry_after')
                                else value.strftime('%Y-%m-%d %H:%M:%S'))
-        result['error_message'] = redact_log(result['error_message'] or '', limit=3500)
-        result['local_path'] = redact_log(result['local_path'] or '', limit=2000)
+        result['error_message'] = str(result['error_message'] or '')
+        result['local_path'] = str(result['local_path'] or '')
+        state = item.upload_state or {}
+        routing = state.get('routing') or {}
+        preview = {}
+        if 'profile_name' in routing:
+            preview['profile_name'] = routing['profile_name']
+        destination = routing.get('destination')
+        if isinstance(destination, dict):
+            preview['destination'] = {
+                key: destination[key] for key in ('type', 'complete_path', '_path_error') if key in destination
+            }
+        if preview:
+            result['upload_state'] = {'routing': preview}
+        result['priority_chain'] = item.priority_chain or []
         # 경로 자체를 노출하지 않고 로컬 스테이징 결과 여부만 UI에 전달한다.
-        staging_path = (item.upload_state or {}).get('staging_local_path')
-        result['hold_reason'] = ((item.upload_state or {}).get('hold') or {}).get('reason')
+        staging_path = state.get('staging_local_path')
+        result['hold_reason'] = (state.get('hold') or {}).get('reason')
         result['staging_completed'] = bool(item.status == 'downloaded' and staging_path and staging_path == item.local_path)
         result['row_key'] = 'db:' + str(item.id)
         result['remote_submission'] = item.remote_submission()
+        result['download_action'] = item.download_action()
+        result['pikpak_vip_priority'] = bool(FeederUtil.pikpak_override_name(item))
+        if item.status == 'downloaded' and item.destination_type == 'rclone_simple':
+            stat = FeederUtil.get_rclone_progress(item.id) or {}
+            result['transfer_active'] = bool(stat) and time.time() - stat.get('_updated_at', 0) <= 30
+        elif item.status == 'failed' and (item.error_message or '').startswith('사용자 전송 중단 요청') and not result['remote_submission']:
+            from .util_upload import UploadUtil
+            result['transfer_active'] = bool(UploadUtil.item_rclone_pid(item.id))
         result['row_version'] = item.updated_time.isoformat(timespec='microseconds') if item.updated_time else ''
         return result
 
@@ -311,8 +336,9 @@ class Dashboard:
         sort_time = datetime.fromtimestamp(observed)
         active = ModelDownload.status.in_(list(RANKS))
         # 첫 페이지나 외부 진행률이 아닌 전체 활성 DB 상태로 현재 단계를 결정한다.
+        override = ModelDownload.upload_state['routing']['pikpak_vip_override'].as_string().label('pikpak_vip_override')
         active_rows = db.session.query(ModelDownload.id, ModelDownload.status,
-                                       ModelDownload.last_status_time, ModelDownload.upload_retry_after).filter(active).all()
+                                       ModelDownload.last_status_time, ModelDownload.upload_retry_after, override).filter(active).all()
         states = {row.status for row in active_rows}
         active_stage = next((stage for stage in TRANSFER_STAGES if stage in states), None)
         ranks = cls.stage_ranks(active_stage)
@@ -322,7 +348,7 @@ class Dashboard:
             deferred = row.status in ('pending_upload', 'pending_local_staging') and bool(
                 row.upload_retry_after and row.upload_retry_after > sort_time)
             status_time = row.last_status_time if row.status == 'pending_upload' else None
-            return ranks.get(row.status, 99), deferred, status_time is not None, status_time or datetime.min, row.id
+            return not row.pikpak_vip_override, ranks.get(row.status, 99), deferred, status_time is not None, status_time or datetime.min, row.id
 
         ids = [row.id for row in sorted(active_rows, key=sort_key)]
         cached = cls.engine_view(refresh=False)
@@ -349,16 +375,21 @@ class Dashboard:
         else:
             seen = set(known).intersection(present)
             # 화면 내 갱신은 펼친 깊이를 유지하고 완료/소멸로 빈 자리만 보충한다.
-            added = [key for key in keys if key not in seen][:max(0, max(40, len(known)) - len(seen))]
-            seen.update(added)
-            chosen = set(added)
+            depth = max(40, len(known))
+            priority_keys = {'db:' + str(row.id) for row in active_rows if row.pikpak_vip_override}
+            # 첫 화면에 새로 들어온 우선 항목은 기존 화면 깊이 안에서 맨 뒤 항목과 교체한다.
+            seen.update(priority_keys.intersection(keys[:depth]))
+            if len(seen) > depth:
+                seen = set([key for key in keys if key in seen][:depth])
+            seen.update([key for key in keys if key not in seen][:max(0, depth - len(seen))])
+            chosen = seen.difference(known)
             known_ids = [int(key[3:]) for key in seen if key.startswith('db:')]
             for row in db.session.query(ModelDownload.id, ModelDownload.updated_time).filter(active, ModelDownload.id.in_(known_ids)).all():
                 version = row.updated_time.isoformat(timespec='microseconds') if row.updated_time else ''
                 if known.get('db:' + str(row.id)) != version:
                     chosen.add('db:' + str(row.id))
             chosen.update(key for key in seen if key.startswith('engine:'))
-            removed = set(known).difference(present)
+            removed = set(known).difference(seen)
             try:
                 counts = cls.counts()
             except Exception:
@@ -412,10 +443,10 @@ class Dashboard:
                     engine = DownloadUtil.create_engine(config)
                     if not engine:
                         raise ValueError('engine_unavailable')
-                    rows, error = engine.get_status(resolve_paths=False) if config.get('engine_type') == 'pikpak' else engine.get_status()
+                    rows, error = engine.get_status(resolve_paths=False) if config.get('engine_type') in ('pikpak', 'alldebrid') else engine.get_status()
                     if error:
                         FeederUtil.engine_auth_error(engine, error, 'get_status')
-                        raise RuntimeError('engine_status_error')
+                        raise RuntimeError(DownloadUtil.engine_error_detail(engine, error))
                     return rows, getattr(engine, 'status_list_complete', True)
                 finally:
                     FeederUtil.release_runtime_lock(running, owner)
@@ -513,9 +544,13 @@ class Dashboard:
                 (stat.get('downloaded_bytes') or 0) > 0 or (stat.get('download_speed') or 0) > 0)
             if stale:
                 stat = dict(stat, download_speed=0, speed_str='갱신 지연')
+            source_type = stat.get('transfer_source_type')
+            transfer_details = {}
+            if active and source_type in ('http_url', 'rclone_remote', 'local_file'):
+                transfer_details['transfer_source_type'] = source_type
             items.append({'id': item.id, 'status': item.status, 'row_version': cls.serialize(item)['row_version'],
                           'file_size': stat.get('total_bytes') or item.file_size,
                           **{key: stat[key] for key in ('progress', 'download_speed', 'speed_str', 'downloaded_bytes') if key in stat},
                           'eta': (stat.get('eta') if stat.get('eta') is not None else '') if active else '',
-                          'transfer_active': active, 'progress_stale': stale})
+                          'transfer_active': active, 'progress_stale': stale, **transfer_details})
         return {'success': True, 'items': items, 'observed_at': time.time()}

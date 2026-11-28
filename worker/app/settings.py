@@ -123,7 +123,7 @@ class Settings:
     def destination_remotes(self) -> tuple[str, ...]:
         return self.validate_remotes()['destination']
 
-    def validate_remotes(self) -> dict[str, tuple[str, ...]]:
+    def validate_remotes(self, source_types=('webdav', 'pikpak')) -> dict[str, tuple[str, ...]]:
         config = configparser.RawConfigParser(interpolation=None)
         try:
             with self.rclone_config.open(encoding='utf-8') as stream:
@@ -133,7 +133,7 @@ class Settings:
         # 작업에 지정된 이름을 실제 설정과 대조한다. 이전 환경변수의 고정 목록은 사용하지 않는다.
         return {field: tuple(name for name in config.sections()
                     if re.fullmatch(r'[A-Za-z0-9_-]+', name) and config.get(name, 'type', fallback='') in kinds)
-                for field, kinds in (('source', ('webdav', 'pikpak')), ('destination', ('drive',)))}
+                for field, kinds in (('source', source_types), ('destination', ('drive',)))}
 
     def validate_paths(self) -> None:
         if not self.rclone_binary.is_file() or not os.access(self.rclone_binary, os.X_OK):

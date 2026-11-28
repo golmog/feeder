@@ -1,6 +1,10 @@
 // =============================================================================
 // DOWNLOAD 모듈 전용 스크립트 (Queue & List & Setting 통합)
 // =============================================================================
+// FF 공통 스크립트가 덮어쓰기 전에 Feeder 목록 함수를 보관한다.
+window.__feederDownloadListSearch = window.globalRequestSearch;
+window.__feederDownloadListPaging = window.make_page_html;
+
 var sse_source = null;
 var feeder_dashboard = null;
 var queue_page_closed = false;
@@ -37,24 +41,17 @@ var available_engine_schemas = [];
 var available_transporter_schemas = [];
 var download_list_filter_ids = ['feed_select', 'engine_select'];
 var download_list_restore_scroll = 0;
+var download_list_request_generation = 0;
 
-// 리스트 화면에서만 공통 검색 함수를 감싸 큐/크롤링/피드에는 영향 없이 새로고침 중 높이를 유지한다.
+// 새 검색과 페이지 이동은 이미 요청한 부분 갱신보다 우선한다.
 function init_download_list_search() {
   var commonSearch = window.globalRequestSearch;
   var firstSearch = true;
   window.globalRequestSearch = function (page, preserveScroll) {
     if (preserveScroll === true) {
-      var rows = $('#download_list_tbody').html();
-      var topPage = $('#page1').html();
-      var bottomPage = $('#page2').html();
-      localStorage.setItem(sub + '_scroll_y', String(window.scrollY || 0));
-      commonSearch(page, true);
-      // 공통 검색 함수가 임시 스켈레톤으로 교체한 DOM은 응답 전 즉시 원상 복구한다.
-      $('#download_list_tbody').html(rows);
-      $('#page1').html(topPage);
-      $('#page2').html(bottomPage);
-      return;
+      return refresh_download_list_in_place();
     }
+    download_list_request_generation++;
     if (firstSearch) firstSearch = false;
     else {
       download_list_restore_scroll = 0;
@@ -68,6 +65,68 @@ function restore_download_list_scroll() {
   var y = download_list_restore_scroll;
   download_list_restore_scroll = 0;
   if (y > 0) setTimeout(function () { window.scrollTo({top:y, behavior:'instant'}); }, 10);
+}
+
+function download_list_view_query() {
+  var query = {};
+  $('#form_search').serializeArray().forEach(function (field) { query[field.name] = field.value; });
+  query.page = localStorage.getItem(sub + '_current_page') || '1';
+  query.search_word = (query.search_word || '').trim();
+  return query;
+}
+
+function refresh_download_list_in_place(scrollY) {
+  var tbody = $('#download_list_tbody')[0];
+  if (!tbody) return;
+  var generation = ++download_list_request_generation;
+  var searchPending = current_search_xhr;
+  function request() {
+    if (generation !== download_list_request_generation) return;
+    var query = download_list_view_query();
+    var signature = JSON.stringify(query);
+    var savedY = scrollY == null ? window.scrollY || 0 : scrollY;
+    function currentView() {
+      return generation === download_list_request_generation && signature === JSON.stringify(download_list_view_query());
+    }
+    $.ajax({
+      url: '/' + package_name + '/ajax/' + sub + '/web_list',
+      type: 'POST', dataType: 'json', cache: false, global: false, data: query,
+      success: function (data) {
+        if (!currentView()) return;
+        if (!data || data.success === false || !Array.isArray(data.list) || !data.paging) {
+          notify('다운로드 목록을 갱신하지 못했습니다.', 'warning');
+          return;
+        }
+        var paging = data.paging;
+        var previous = current_data && current_data.paging;
+        var beforeUpdateY = window.scrollY;
+        var restoreY = searchPending ? beforeUpdateY : savedY;
+        update_download_list_rows(tbody, data.list);
+        current_data = data;
+        var page = String(paging.current_page || paging.page || query.page);
+        if (page !== query.page) localStorage.setItem(sub + '_current_page', page);
+        if (!previous || ['current_page', 'total_page', 'start_page', 'end_page', 'prev_page', 'next_page'].some(function (key) {
+          return previous[key] !== paging[key];
+        })) make_page_html(paging);
+        if (window.scrollY !== beforeUpdateY && window.scrollY !== restoreY) {
+          window.scrollTo({top: restoreY, behavior: 'instant'});
+        }
+      },
+      error: function () {
+        if (currentView()) notify('다운로드 목록을 갱신하지 못했습니다.', 'warning');
+      }
+    });
+  }
+  if (searchPending) searchPending.always(request);
+  else request();
+}
+
+function capture_download_list_action_refresh() {
+  var generation = download_list_request_generation;
+  var scrollY = window.scrollY || 0;
+  return function () {
+    refresh_download_list_in_place(generation === download_list_request_generation ? scrollY : undefined);
+  };
 }
 
 function update_worker_network_help() {
@@ -149,6 +208,8 @@ $(document).ready(function () {
     var saved_page = localStorage.getItem(sub + '_current_page') || '1';
     var saved_scroll = Math.max(0, parseInt(localStorage.getItem(sub + '_scroll_y'), 10) || 0);
     download_list_restore_scroll = saved_scroll;
+    window.globalRequestSearch = window.__feederDownloadListSearch;
+    window.make_page_html = window.__feederDownloadListPaging;
     init_download_list_search();
     window.addEventListener('pagehide', function () {
       localStorage.setItem(sub + '_scroll_y', String(window.scrollY || 0));
@@ -235,6 +296,7 @@ function render_download_activity(data) {
     download_activity_cursor = entry.id;
     download_activity_last_time = entry.timestamp * 1000;
     var row = document.createElement('div');
+    row.style.whiteSpace = 'pre-wrap';
     row.className = entry.level === 'error' ? 'text-danger' : (entry.level === 'warning' ? 'text-warning' : '');
     row.textContent = format_download_activity_time(download_activity_last_time) +
       ' [' + entry.stage + '] ' + entry.message;
@@ -625,6 +687,8 @@ function render_queue_rows(list, activeStage, queueTime) {
     return !!(queueTime && item.upload_retry_after && item.upload_retry_after.replace(' ', 'T') > queueTime);
   }
   list = list.slice().sort(function (a, b) {
+    var priority = Number(Boolean(b.pikpak_vip_priority)) - Number(Boolean(a.pikpak_vip_priority));
+    if (priority) return priority;
     var rankA = rank(a), rankB = rank(b);
     if (rankA !== rankB) return rankA - rankB;
     if (rankA < 99 && ['uploading', 'local_staging', 'downloading'].indexOf(a.status) >= 0) {
@@ -652,6 +716,7 @@ function render_queue_rows(list, activeStage, queueTime) {
     var key = $(this).attr('data-queue-id'); currentRows[key] = this; oldOrder.push(key);
   });
   var previous = render_queue_rows.signatures || {};
+  var transferSourceLabels = new Map([['http_url', 'HTTP'], ['rclone_remote', '리모트'], ['local_file', '로컬']]);
   var focus = document.activeElement;
   var focusedKey = focus && $(focus).closest('tr').attr('data-queue-id');
   var focusedAction = focus && $(focus).attr('data-action');
@@ -664,6 +729,10 @@ function render_queue_rows(list, activeStage, queueTime) {
     }
     var it = {};
     Object.keys(raw).forEach(function (key) { it[key] = typeof raw[key] === 'string' ? queue_escape_html(raw[key]) : raw[key]; });
+    var transferSourceLabel = it.transfer_active && !it.progress_stale && it.status !== 'relay_transferring'
+      ? transferSourceLabels.get(it.transfer_source_type) : '';
+    var transferSourceBadge = transferSourceLabel
+      ? '<span class="badge badge-secondary ml-1">' + transferSourceLabel + '</span>' : '';
     var str = '';
     var statusBadge = '';
     if (it.status === 'pending') statusBadge = '<span class="badge badge-warning">대기 (Pending)</span>';
@@ -693,13 +762,13 @@ function render_queue_rows(list, activeStage, queueTime) {
     else statusBadge = '<span class="badge badge-secondary">' + it.status + '</span>';
 
     var engineInfo = it.current_engine_name ? '<br><small class="text-muted">엔진: ' + it.current_engine_name + '</small>' : '';
-    var errorMsg = it.error_message ? '<div class="mt-1 small ' + (it.status === 'pending_upload' || it.duplicate_of ? 'text-warning' : 'text-danger') + ' font-weight-bold"><i class="fa fa-exclamation-triangle mr-1"></i>' + it.error_message + '</div>' : '';
+    var errorMsg = it.error_message ? '<div class="mt-1 small ' + (it.status === 'pending_upload' || it.duplicate_of ? 'text-warning' : 'text-danger') + ' font-weight-bold" style="white-space: pre-wrap; word-break: break-all;"><i class="fa fa-exclamation-triangle mr-1"></i>' + it.error_message + '</div>' : '';
     var timeStr = it.updated_time || it.created_time || '';
     var pathDisplay = '';
     if (it.status === 'engine_unverified' || it.status === 'engine_unmanaged' || it.status === 'ad_unmanaged') {
       pathDisplay = '<span class="text-muted"><i class="fa fa-cloud mr-1"></i>원격 클라우드 보관</span>';
     } else if (it.local_path) {
-      pathDisplay = '<code>' + it.local_path + '</code>';
+      pathDisplay = '<code style="white-space: pre-wrap;">' + it.local_path + '</code>';
     } else {
       pathDisplay = '<span class="text-muted">-</span>';
     }
@@ -754,7 +823,7 @@ function render_queue_rows(list, activeStage, queueTime) {
       detailHtml += '<div class="mt-1 p-1 px-2 rounded" style="background: rgba(23, 162, 184, 0.08); border: 1px solid rgba(23, 162, 184, 0.25);">';
       detailHtml += '  <div class="d-flex justify-content-between align-items-center mb-1 small font-weight-bold">';
       detailHtml += '    <span class="text-info" style="font-size: 0.82rem;"><i class="fa fa-hdd-o mr-1"></i>로컬 스테이징 수신: ' + progVal + '% (' + dlBytesStr + ' / ' + totalBytesStr + ')' + etaStr + '</span>';
-      detailHtml += '    <span class="badge badge-info"><i class="fa fa-tachometer mr-1"></i>' + speedStr + '</span>';
+      detailHtml += '    <span class="text-nowrap"><span class="badge badge-info"><i class="fa fa-tachometer mr-1"></i>' + speedStr + '</span>' + transferSourceBadge + '</span>';
       detailHtml += '  </div>';
       detailHtml += '  <div class="progress" style="height: 12px; background-color: rgba(255, 255, 255, 0.15); border-radius: 3px;">';
       detailHtml += '    <div class="progress-bar progress-bar-striped progress-bar-animated bg-info" role="progressbar" style="width: ' + progVal + '%; font-size: 0.72rem; line-height: 12px;" aria-valuenow="' + progVal + '" aria-valuemin="0" aria-valuemax="100">' + (progVal > 8 ? progVal + '%' : '') + '</div>';
@@ -774,7 +843,7 @@ function render_queue_rows(list, activeStage, queueTime) {
       detailHtml += '<div class="mt-1 p-1 px-2 rounded" style="background: rgba(40, 167, 69, 0.08); border: 1px solid rgba(40, 167, 69, 0.25);">';
       detailHtml += '  <div class="d-flex justify-content-between align-items-center mb-1 small font-weight-bold">';
       detailHtml += '    <span class="text-success" style="font-size: 0.82rem;"><i class="fa fa-cloud-upload mr-1"></i>' + uploadTargetTitle + ': ' + progVal + '% (' + dlBytesStr + ' / ' + totalBytesStr + ')' + etaStr + '</span>';
-      detailHtml += '    <span class="badge badge-success"><i class="fa fa-tachometer mr-1"></i>' + speedStr + '</span>';
+      detailHtml += '    <span class="text-nowrap"><span class="badge badge-success"><i class="fa fa-tachometer mr-1"></i>' + speedStr + '</span>' + transferSourceBadge + '</span>';
       detailHtml += '  </div>';
       detailHtml += '  <div class="progress" style="height: 12px; background-color: rgba(255, 255, 255, 0.15); border-radius: 3px;">';
       detailHtml += '    <div class="progress-bar progress-bar-striped progress-bar-animated bg-success" role="progressbar" style="width: ' + progVal + '%; font-size: 0.72rem; line-height: 12px;" aria-valuenow="' + progVal + '" aria-valuemin="0" aria-valuemax="100">' + (progVal > 8 ? progVal + '%' : '') + '</div>';
@@ -835,8 +904,9 @@ function render_queue_rows(list, activeStage, queueTime) {
         var singleDisabled = !last_pipeline_control || last_pipeline_control.state !== 'paused';
         str += '      <button type="button" class="btn btn-sm btn-outline-primary queue_action_btn" data-action="execute_single" data-id="' + it.id + '"' + (singleDisabled ? ' disabled' : '') + ' title="전체 작업이 완전히 중단된 상태에서 이 항목만 실행합니다.">개별 실행</button>';
       }
-      str += '      <button type="button" class="btn btn-sm btn-warning text-dark font-weight-bold queue_action_btn" data-action="retry" data-id="' + it.id + '" title="현재 전송 단계 또는 보존된 로컬 파일부터 재개합니다.">재시도</button>';
+      str += download_action_button(it, 'queue_action_btn');
       str += redownload_button(it, 'queue_action_btn');
+      str += stop_transfer_button(it, 'queue_action_btn');
       str += '      <button type="button" class="btn btn-sm btn-success text-white queue_action_btn" data-action="force_complete" data-id="' + it.id + '">완료</button>';
       str += '      <button type="button" class="btn btn-sm btn-secondary text-white queue_action_btn" data-action="force_fail" data-id="' + it.id + '">실패</button>';
       str += '      <button type="button" class="btn btn-sm btn-danger text-white queue_action_btn" data-action="delete" data-id="' + it.id + '">삭제</button>';
@@ -879,12 +949,29 @@ $('#queue_refresh_btn').click(function (e) {
 });
 
 function redownload_button(item, actionClass) {
-  if (['pending', 'pending_local_staging', 'downloaded', 'waiting_transporter', 'pending_upload', 'move_failed', 'failed', 'completed', 'cancelled'].indexOf(item.status) === -1) return '';
-  var size = ['queue_action_btn', 'btn_list_action'].indexOf(actionClass) !== -1 ? 'btn-sm ' : '';
-  return '<button type="button" class="btn ' + size + 'btn-outline-warning ' + actionClass + '" data-action="redownload" data-id="' + queue_escape_html(item.id) + '" title="임시 파일과 이전 전송 상태를 정리하고 1순위 엔진부터 다시 등록합니다.">처음부터 다시 받기</button>';
+  return '<button type="button" class="btn btn-sm btn-outline-warning ' + actionClass + '" data-action="redownload" data-id="' +
+    queue_escape_html(item.id) + '">다시 받기</button>';
 }
-function confirm_redownload() {
-  return confirm('기존 엔진 작업과 임시 업로드·로컬 스테이징 파일을 정리하고 1순위 엔진부터 다시 등록하시겠습니까?\n기존 최종 보관 파일은 삭제하지 않습니다. 작업 중단 상태는 유지됩니다.');
+
+function download_action_button(item, actionClass) {
+  var role = item.download_action;
+  if (role !== 'initialize' && role !== 'resume') return '';
+  var label = role === 'initialize' ? '초기화' : '전송 재개';
+  var title = role === 'initialize' ? '기존 소유 엔진의 작업·다운로드 결과 정리 후 새 시도를 준비합니다.' : '기존 전송 체크포인트에서 재개합니다.';
+  return '<button type="button" class="btn btn-sm btn-warning text-dark font-weight-bold ' + actionClass +
+    '" data-action="retry" data-role="' + role + '" data-id="' + queue_escape_html(item.id) + '" title="' + title + '">' + label + '</button>';
+}
+function stop_transfer_button(item, actionClass) {
+  if (item.status === 'relay_transferring' || item.status === 'blocked' || item.status === 'cancelled' || item.status === 'completed') return '';
+  if (!item.remote_submission && ['uploading', 'local_staging'].indexOf(item.status) === -1 &&
+      !(item.status === 'downloaded' && item.destination_type === 'rclone_simple' && item.transfer_active) &&
+      !(item.status === 'failed' && (item.error_message || '').indexOf('사용자 전송 중단 요청') === 0 && item.transfer_active)) return '';
+  return '<button type="button" class="btn btn-sm btn-outline-warning ' + actionClass +
+    '" data-action="stop_transfer" data-id="' + item.id + '">전송 중단</button>';
+}
+
+function confirm_stop_transfer() {
+  return confirm('전송 프로세스만 중단하며 콘텐츠·원본·임시 파일은 삭제하지 않습니다. 다른 작업은 계속됩니다.');
 }
 
 $(document).on('click', '.queue_action_btn', function (e) {
@@ -892,10 +979,17 @@ $(document).on('click', '.queue_action_btn', function (e) {
   var generation = queue_page_generation;
   var act = $(this).data('action');
   var id = $(this).data('id');
+  if (act === 'redownload') {
+    var item = cached_download_list.find(function (row) { return row.row_key === 'db:' + id; });
+    if (item) open_download_retry_modal(item, act);
+    return;
+  }
   var targetRow = $(this).closest('tr');
   var actionButton = $(this);
-  if (act === 'redownload' && (actionButton.prop('disabled') || !confirm_redownload())) return;
-  if (act === 'redownload') actionButton.prop('disabled', true);
+  if (act === 'retry' && actionButton.data('role') === 'initialize' &&
+      !confirm('기존 소유 엔진의 해당 작업·다운로드 결과 파일 삭제를 시도하고 초기화하시겠습니까?\n삭제 실패는 안내하며 다음 등록을 막지 않습니다. 작업 중단 상태는 유지됩니다.')) return;
+  if (act === 'stop_transfer' && (actionButton.prop('disabled') || !confirm_stop_transfer())) return;
+  if (act === 'stop_transfer') actionButton.prop('disabled', true);
 
   if (act === 'block' && !confirm('전송을 즉시 중단하고 이 콘텐츠를 차단하시겠습니까?\n로컬 스테이징과 원격 임시 업로드 파일도 삭제합니다.')) return;
   if (act === 'execute_single') $('.queue_action_btn[data-action="execute_single"]').prop('disabled', true);
@@ -905,15 +999,16 @@ $(document).on('click', '.queue_action_btn', function (e) {
     type: 'POST',
     data: { action: act, id: id },
     dataType: 'json',
-    complete: function () { if (act === 'redownload') actionButton.prop('disabled', false); },
+    complete: function () { if (act === 'stop_transfer') actionButton.prop('disabled', false); },
     success: function (data) {
       if (queue_page_closed || generation !== queue_page_generation) return;
       if (data.ret === 'success') {
         if (data.control) render_pipeline_control(data.control);
-        notify(data.msg || '작업이 처리되었습니다.', 'info');
+        notify(data.msg || '작업이 처리되었습니다.', data.warning ? 'warning' : 'info');
         request_active_queue();
       } else {
         notify(data.msg || '실패', 'warning');
+        if (act === 'stop_transfer') request_active_queue();
         if (act === 'execute_single') refresh_pipeline_control();
       }
     },
@@ -976,13 +1071,15 @@ function open_orphan_profile(btn) {
 }
 
 var ad_reabsorb_candidates = [];
-var engine_sync = {generation:0, preview:null, reading:false, applying:false, ready:false};
+var engine_sync = {generation:0, request:null, timer:null, submitting:false, reading:false, applying:false, ready:false, open:false};
 function update_engine_sync_controls() {
-  var busy = engine_sync.reading || engine_sync.applying, selected = $('.ad-reabsorb-choice:checked').length;
+  var busy = engine_sync.submitting || engine_sync.reading || engine_sync.applying;
+  var selected = $('.ad-reabsorb-choice:checked').length;
   $('.ad-reabsorb-choice').prop('disabled', busy || !engine_sync.ready);
   $('#ad_reabsorb_all_btn, #ad_reabsorb_none_btn, #ad_reabsorb_safe_btn').prop('disabled', busy || !engine_sync.ready || !ad_reabsorb_candidates.length);
   $('#ad_reabsorb_apply_btn').prop('disabled', busy || !engine_sync.ready || !selected);
-  $('#engine_sync_select, #engine_sync_preview_btn').prop('disabled', engine_sync.applying);
+  $('#engine_sync_preview_btn').prop('disabled', busy);
+  $('#engine_sync_select').prop('disabled', engine_sync.submitting || engine_sync.applying);
   $('#engine_sync_selected_count').text('선택 ' + selected + '건');
   $('#ad_reabsorb_rows').attr('aria-busy', busy ? 'true' : 'false');
 }
@@ -991,76 +1088,190 @@ function engine_sync_loading(loading, message) {
   $('#engine_sync_loading').toggle(loading).attr('aria-hidden', loading ? 'false' : 'true');
   update_engine_sync_controls();
 }
-function cancel_engine_sync_preview() {
-  engine_sync.generation++;
-  var pending = engine_sync.preview;
-  engine_sync.preview = null; engine_sync.reading = false; engine_sync.ready = false;
-  if (pending) pending.abort();
-  engine_sync_loading(false);
-}
 function reset_engine_sync_preview(message) {
-  cancel_engine_sync_preview();
+  engine_sync.generation++;
+  clearTimeout(engine_sync.timer);
+  if (engine_sync.request) engine_sync.request.abort();
+  engine_sync.request = null;
+  engine_sync.reading = false; engine_sync.applying = false; engine_sync.ready = false;
   ad_reabsorb_candidates = [];
   $('#ad_reabsorb_rows').empty();
   $('#ad_reabsorb_result').text(message || '대상 엔진을 선택하고 미리보기 조회를 눌러주세요.');
-  update_engine_sync_controls();
+  $('#engine_sync_progress, #engine_sync_summary').toggle(false);
+  engine_sync_loading(false);
+}
+function engine_sync_post(command, data, success, error) {
+  return $.ajax({url:'/' + package_name + '/ajax/' + sub + '/' + command,
+    type:'POST', dataType:'json', global:false, data:data, success:success, error:error});
+}
+function show_engine_sync_job(job) {
+  var stages = {queued:'실행 대기', remote:'원격 엔진 목록 조회', db:'DB 읽기 및 인덱스 준비',
+    paths:'소스 경로 인덱스 준비', candidates:'미리보기 후보 판정', apply:'선택 항목 적용', delete_scan:'삭제 묶음 원격 목록 재확인'};
+  var states = {queued:'대기', running:'실행 중', completed:'완료', partial:'부분 완료', failed:'실패'};
+  var details = job.details || {}, stage = stages[job.stage] || job.stage;
+  var counted = typeof job.total === 'number', total = counted ? job.total : 0;
+  var outcome = job.result || details;
+  $('#engine_sync_loading_text').text(states[job.state] + ' · ' + stage +
+    (details.engine ? ' · ' + details.engine + (details.task_id ? '/' + details.task_id : '') : '') +
+    (counted ? ' · ' + job.current + '/' + total : '') + (job.waiting ? ' · 응답 대기 중' : ''));
+  var bar = $('#engine_sync_progress').toggle(counted || !!job.waiting);
+  if (counted && !job.waiting) bar.attr('max', total || 1).attr('value', total ? job.current : 1);
+  else bar.removeAttr('value');
+  var counts = '';
+  if (job.stage === 'candidates') counts = '연결 ' + (details.merge || 0) + ' · 수동 연결 ' + (details.manual_merge || 0) +
+    ' · 삭제 ' + (details.delete || 0) + ' · 스킵 ' + (details.skip || 0);
+  if (job.mode === 'apply' && outcome.success_count !== undefined) counts = '성공 ' + outcome.success_count +
+    ' · 실패 ' + outcome.failed_count + ' · 스킵 ' + outcome.skip_count;
+  $('#engine_sync_summary').text((counts ? counts + ' · ' : '') + '작업 ID ' + job.job_id +
+    ' · 갱신 ' + new Date(job.updated_at * 1000).toLocaleTimeString()).toggle(true);
+}
+function poll_engine_sync(jobId, generation, restore) {
+  function retry() {
+    engine_sync.timer = setTimeout(function () { poll_engine_sync(jobId, generation, restore); }, 2000);
+  }
+  if (!engine_sync.open || generation !== engine_sync.generation) return;
+  engine_sync.request = engine_sync_post('engine_sync_status', jobId ? {job_id:jobId} : {}, function (data) {
+    if (!engine_sync.open || generation !== engine_sync.generation) return;
+    engine_sync.request = null;
+    if (data.ret !== 'success') { retry(); return; }
+    if (!data.job && jobId) { poll_engine_sync(null, generation, restore); return; }
+    receive_engine_sync_job(data.job, generation, restore);
+  }, function () {
+    if (!engine_sync.open || generation !== engine_sync.generation) return;
+    $('#ad_reabsorb_result').text('진행 상태 연결을 다시 확인 중입니다.');
+    retry();
+  });
+}
+function receive_engine_sync_job(job, generation, restore) {
+  var active = job && (job.state === 'queued' || job.state === 'running');
+  engine_sync.reading = !!active;
+  engine_sync.applying = !!(active && job.mode === 'apply');
+  engine_sync_loading(!!job);
+  if (!job) return;
+  if (restore) $('#engine_sync_select').val(job.engine_name || '');
+  show_engine_sync_job(job);
+  if (active) {
+    $('#ad_reabsorb_result').text((job.details || {}).last_error || '');
+    engine_sync.timer = setTimeout(function () { poll_engine_sync(job.job_id, generation, false); }, 2000);
+    return;
+  }
+  if ((job.engine_name || '') !== ($('#engine_sync_select').val() || '')) return;
+  var data = job.result || {};
+  if (job.mode === 'preview' && data.ret === 'success') show_ad_reabsorb_preview(data);
+  else if (job.mode === 'apply' && data.results) {
+    $('#ad_reabsorb_result').text((job.message ? job.message + '\n' : '') +
+      '성공 ' + data.success_count + ' / 실패 ' + data.failed_count + ' / 스킵 ' + data.skip_count +
+      ' / 충돌 ' + data.conflict_count + '\n' + data.results.map(function (row) {
+        return row.engine_name + '/' + row.task_id + ': ' + row.reason;
+      }).join('\n'));
+    request_active_queue();
+  } else $('#ad_reabsorb_result').text(job.message || '작업 결과를 확인하지 못했습니다.');
+}
+function start_engine_sync(command, data) {
+  if (engine_sync.submitting || engine_sync.reading || engine_sync.applying) return;
+  reset_engine_sync_preview('');
+  var generation = engine_sync.generation;
+  engine_sync.submitting = true;
+  engine_sync.applying = command === 'engine_sync_apply';
+  engine_sync_loading(true, '작업 접수 중…');
+  engine_sync_post(command, data, function (result) {
+    engine_sync.submitting = false;
+    if (!engine_sync.open) return;
+    if (generation !== engine_sync.generation) {
+      poll_engine_sync(null, engine_sync.generation, true);
+      return;
+    }
+    if (result.ret === 'success' && result.job) receive_engine_sync_job(result.job, generation, false);
+    else {
+      engine_sync.applying = false;
+      $('#ad_reabsorb_result').text(result.msg || '작업 접수 실패');
+      engine_sync_loading(false);
+    }
+  }, function () {
+    engine_sync.submitting = false;
+    if (!engine_sync.open) return;
+    engine_sync.reading = true;
+    $('#ad_reabsorb_result').text('작업 접수 결과를 확인 중입니다.');
+    poll_engine_sync(null, engine_sync.generation, generation !== engine_sync.generation);
+  });
 }
 function request_engine_sync_preview(command, data, onNew) {
-  $('#ad_reabsorb_modal').modal('show');
-  if (engine_sync.applying) { engine_sync_loading(true, '적용 결과 확인 중…'); return; }
-  cancel_engine_sync_preview();
+  if (engine_sync.submitting || engine_sync.applying) return;
+  reset_engine_sync_preview();
   var generation = engine_sync.generation;
+  engine_sync.open = true;
   engine_sync.reading = true;
+  $('#ad_reabsorb_modal').modal('show');
   engine_sync_loading(true, '미리보기 조회 중…');
-  engine_sync.preview = $.ajax({url: '/' + package_name + '/ajax/' + sub + '/' + command,
-    type:'POST', dataType:'json', global:false, data:data,
-    success:function (result) {
-      if (generation !== engine_sync.generation) return;
-      if (result.ret === 'new' && onNew) { $('#ad_reabsorb_modal').modal('hide'); onNew(); }
-      else if (result.ret === 'success') show_ad_reabsorb_preview(result);
-      else $('#ad_reabsorb_result').text(result.msg || '미리보기 조회 실패 · 다시 조회해주세요.');
-    }, error:function () {
-      if (generation === engine_sync.generation) $('#ad_reabsorb_result').text('미리보기 조회 실패 · 다시 조회해주세요.');
-    }, complete:function () {
-      if (generation !== engine_sync.generation) return;
-      engine_sync.preview = null; engine_sync.reading = false;
-      engine_sync_loading(false);
-    }});
+  engine_sync.request = engine_sync_post(command, data, function (result) {
+    if (generation !== engine_sync.generation) return;
+    engine_sync.request = null;
+    engine_sync.reading = false;
+    engine_sync_loading(false);
+    if (result.ret === 'new' && onNew) { $('#ad_reabsorb_modal').modal('hide'); onNew(); }
+    else if (result.ret === 'success') show_ad_reabsorb_preview(result);
+    else $('#ad_reabsorb_result').text(result.msg || '미리보기 조회 실패 · 다시 조회해주세요.');
+  }, function () {
+    if (generation !== engine_sync.generation) return;
+    engine_sync.reading = false;
+    engine_sync_loading(false);
+    $('#ad_reabsorb_result').text('미리보기 조회 실패 · 다시 조회해주세요.');
+  });
 }
 function show_ad_reabsorb_preview(data) {
-  var all = data.candidates || [];
-  ad_reabsorb_candidates = all.filter(function (candidate) { return ['merge', 'manual_merge', 'delete'].indexOf(candidate.action) >= 0; });
+  engine_sync.open = true;
+  ad_reabsorb_candidates = data.candidates || [];
   engine_sync.ready = true;
   $('#engine_sync_select').val(data.engine_name || '');
   var table = $('<table class="table table-sm"><thead><tr><th>선택</th><th>작업 정보</th></tr></thead></table>');
   var body = $('<tbody>');
+  var selectableCount = 0;
   ad_reabsorb_candidates.forEach(function (candidate, index) {
     var row = $('<tr>');
-    row.append($('<td>').append($('<input type="checkbox" class="ad-reabsorb-choice">').val(index)
-      .prop('checked', candidate.action === 'merge')));
+    var choice = $('<td>');
+    if (['merge', 'manual_merge', 'delete'].indexOf(candidate.action) >= 0) {
+      choice.append($('<input type="checkbox" class="ad-reabsorb-choice">').val(index)
+        .prop('checked', candidate.action === 'merge'));
+      selectableCount++;
+    }
+    row.append(choice);
     var info = $('<td class="engine-sync-info">');
     info.append($('<div>').text((candidate.item_id ? '#' + candidate.item_id + ' ' : '') + (candidate.title || candidate.filename || '') +
       ' · ' + candidate.engine_name + '/' + candidate.task_id));
     info.append($('<div class="small text-muted mt-1">').text(candidate.reason));
+    var status = [];
+    if (candidate.status) status.push('DB 상태 ' + candidate.status + ' · 현재 엔진 ' + (candidate.current_engine_name || '미배정'));
+    if (candidate.remote_status) status.push('원격 상태 ' + candidate.remote_status);
+    if (status.length) info.append($('<div class="small text-muted">').text(status.join(' · ')));
+    if (candidate.error_message) info.append($('<div class="small text-muted">').text('DB 오류 ' + candidate.error_message));
     row.append(info); body.append(row);
   });
-  table.append(body); $('#ad_reabsorb_rows').empty().append(table);
-  if (!ad_reabsorb_candidates.length) $('#ad_reabsorb_rows').empty().text('현재 실행 가능한 항목 없음');
-  $('#ad_reabsorb_result').text('선택 가능 ' + ad_reabsorb_candidates.length + '건 / 조회 ' + all.length + '건 · 제외 ' +
-    (all.length - ad_reabsorb_candidates.length) + '건 · 삭제 후보는 별도 확인이 필요합니다.');
+  var rows = $('#ad_reabsorb_rows').empty();
+  var total = ad_reabsorb_candidates.length;
+  if (total) rows.append(table.append(body));
+  else rows.text('조회된 항목이 없습니다.');
+  $('#ad_reabsorb_result').text('조회 ' + total + '건 / 선택 가능 ' + selectableCount + '건 / 조회 전용 ' +
+    (total - selectableCount) + '건 · 삭제 후보는 별도 확인이 필요합니다.');
   update_engine_sync_controls(); $('#ad_reabsorb_modal').modal('show');
 }
 $(document).on('click', '#ad_reabsorb_preview_btn', function () {
-  reset_engine_sync_preview(engine_sync.applying ? '이전 적용 결과를 확인 중입니다. 종료 후 미리보기를 조회해주세요.' : '');
+  reset_engine_sync_preview();
+  engine_sync.open = true;
   $('#ad_reabsorb_modal').modal('show');
+  if (!engine_sync.submitting) {
+    engine_sync.reading = true;
+    engine_sync_loading(true, '최근 동기화 작업 확인 중…');
+    poll_engine_sync(null, engine_sync.generation, true);
+  }
 });
 $(document).on('click', '#engine_sync_preview_btn', function () {
-  request_engine_sync_preview('engine_sync_preview', {engine_name: $('#engine_sync_select').val() || ''});
+  start_engine_sync('engine_sync_preview', {engine_name: $('#engine_sync_select').val() || ''});
 });
 $(document).on('change', '#engine_sync_select', function () {
   reset_engine_sync_preview('선택한 엔진의 미리보기를 조회해주세요.');
 });
 $(document).on('hide.bs.modal', '#ad_reabsorb_modal', function () {
+  engine_sync.open = false;
   reset_engine_sync_preview();
 });
 $(document).on('change', '.ad-reabsorb-choice', update_engine_sync_controls);
@@ -1087,17 +1298,8 @@ $(document).on('click', '#ad_reabsorb_apply_btn', function () {
   var manual = selected.filter(function (c) { return c.action === 'manual_merge'; });
   if (manual.length) message += '\n수동 연결 대상: ' + manual.map(function (c) { return c.engine_name + '/' + c.task_id; }).join(', ');
   if (!window.confirm(message)) return;
-  engine_sync.applying = true; engine_sync.ready = false;
-  engine_sync_loading(true, '선택 항목 적용 중…');
-  $.ajax({url: '/' + package_name + '/ajax/' + sub + '/engine_sync_apply', type: 'POST', dataType: 'json', global:false,
-    data: {selected: JSON.stringify(selected), confirm_delete: deletes.length ? 'true' : 'false', engine_name: $('#engine_sync_select').val() || ''},
-    success: function (data) {
-      if (data.ret !== 'success') { $('#ad_reabsorb_result').text(data.msg || '적용 결과를 확인하지 못했습니다. 미리보기를 다시 조회하세요.'); return; }
-      $('#ad_reabsorb_result').text('성공 ' + data.success_count + ' / 실패 ' + data.failed_count + ' / 스킵 ' + data.skip_count +
-        ' / 충돌 ' + data.conflict_count + ' · ' + data.results.map(function (r) { return r.task_id + ': ' + r.reason; }).join(' · '));
-      request_active_queue();
-    }, error: function () { $('#ad_reabsorb_result').text('실행 결과 확인 실패. 미리보기를 다시 조회하세요.'); },
-    complete: function () { engine_sync.applying = false; engine_sync_loading(false); }});
+  start_engine_sync('engine_sync_apply', {selected: JSON.stringify(selected),
+    confirm_delete: deletes.length ? 'true' : 'false', engine_name: $('#engine_sync_select').val() || ''});
 });
 
 // 고아 작업 큐 흡수 실행 확인
@@ -1142,14 +1344,22 @@ $(document).on('click', '#btn_confirm_adopt_orphan', function (e) {
 // -----------------------------------------------------------------------------
 // [DOWNLOAD: LIST 이력 화면 로직]
 // -----------------------------------------------------------------------------
-function load_retry_profiles() {
+var retry_profiles_generation = 0;
+function load_retry_profiles(onSuccess, onError) {
+  var generation = ++retry_profiles_generation;
   $.ajax({
     url: '/' + package_name + '/ajax/' + sub + '/load_profiles',
     type: 'POST',
     dataType: 'json',
     success: function (data) {
+      if (generation !== retry_profiles_generation) return;
       cached_download_profiles = data.profiles || [];
       current_downloaders = data.downloaders || current_downloaders;
+      if (data.upload_roots) configured_upload_roots = data.upload_roots;
+      if (onSuccess) onSuccess(cached_download_profiles);
+    },
+    error: function () {
+      if (generation === retry_profiles_generation && onError) onError();
     }
   });
 }
@@ -1288,6 +1498,7 @@ $(document).on('click', '#batch_link_submit_btn', function () {
   batch_link_submitting = true;
   var destType = $('#batch_link_dest_type').val() || '';
   var destConfig = destType ? collect_direct_destination_fields(destType, batch_link_field_options()) : null;
+  var refreshList = capture_download_list_action_refresh();
   $('#batch_link_modal :input, #batch_link_open_btn').prop('disabled', true);
   $('#batch_link_result').text('링크를 다운로드 대기열에 등록합니다…');
   $.ajax({url: '/' + package_name + '/ajax/' + sub + '/direct_add_batch', type: 'POST', dataType: 'json', timeout: 120000,
@@ -1300,7 +1511,7 @@ $(document).on('click', '#batch_link_submit_btn', function () {
       Object.keys(labels).forEach(function (key) { summary.push(labels[key] + ' ' + (Number(data.counts[key]) || 0) + '건'); });
       var results = (data.results || []).map(function (row) { return row.line + '행 · ' + (labels[row.status] || '실패') + ' · ' + row.message; });
       $('#batch_link_result').text(data.total === 1 ? results[0] : summary.join(' · ') + '\n' + results.join('\n'));
-      if (data.counts.added > 0) window.globalRequestSearch(localStorage.getItem(sub + '_current_page') || '1', true);
+      if (data.counts.added > 0) refreshList();
     },
     error: function () { $('#batch_link_result').text('등록 결과를 확인하지 못했습니다. 입력은 유지됩니다. 재시도 전 목록에서 등록 여부를 확인해주세요.'); },
     complete: function () {
@@ -1311,89 +1522,124 @@ $(document).on('click', '#batch_link_submit_btn', function () {
   });
 });
 
+var download_list_empty_row = '<tr data-download-empty><td colspan="3" class="py-4 text-muted">검색 조건에 일치하는 다운로드 이력이 없습니다.</td></tr>';
+
+function download_list_row_html(it) {
+  var str = '';
+  var statusBadge = '';
+  if (it.status === 'completed') statusBadge = it.duplicate_of ? '<span class="badge badge-warning">중복 · 전송 생략</span>' : '<span class="badge badge-success">최종 완료</span>';
+  else if (it.status === 'downloading') statusBadge = '<span class="badge badge-primary">다운로드</span>';
+  else if (it.status === 'pending') statusBadge = '<span class="badge badge-warning">대기 (Pending)</span>';
+  else if (it.status === 'cancelled') statusBadge = '<span class="badge badge-secondary">삭제/취소</span>';
+  else if (it.status === 'pending_local_staging' || it.status === 'local_staging') statusBadge = '<span class="badge badge-info">로컬 스테이징</span>';
+  else if (it.status === 'pending_relay') statusBadge = '<span class="badge badge-warning">원격 릴레이 대기</span>';
+  else if (it.status === 'relay_transferring') statusBadge = '<span class="badge badge-primary">원격 릴레이 전송 중</span>';
+  else if (it.status === 'downloaded') statusBadge = '<span class="badge badge-success">' + downloaded_source_label(it) + ' · 이송 대기</span>';
+  else if (it.status === 'pending_upload') statusBadge = '<span class="badge badge-warning">' + pending_upload_label(it) + '</span>';
+  else if (it.status === 'uploading') statusBadge = '<span class="badge badge-primary">업로드 중</span>';
+  else if (it.status === 'waiting_transporter') statusBadge = '<span class="badge badge-warning">이송 설정 복구 대기</span>';
+  else if (it.status === 'move_failed') statusBadge = it.successful ? '<span class="badge badge-success">소스 없음 · 성공 종료 (move_failed)</span>' : '<span class="badge badge-warning">이동 실패</span>';
+  else if (it.status === 'failed') statusBadge = '<span class="badge badge-danger">실패</span>';
+  else if (it.status === 'blocked') statusBadge = '<span class="badge badge-danger">차단</span>';
+  else statusBadge = '<span class="badge badge-secondary">' + it.status + '</span>';
+
+  var engineInfo = it.current_engine_name ? '<br><small class="text-muted">엔진: ' + it.current_engine_name + '</small>' : '';
+  var waitingNotice = (it.status === 'pending' && /현재 엔진 재연결 대기|접수 여부 불명/.test(it.error_message || '')) ||
+    (it.status === 'downloading' && (it.error_message || '').indexOf('PikPak 다운로드 완료 · 파일 경로 확인 대기:') === 0);
+  var errorMsg = it.error_message ? '<div class="mt-1 small ' + (it.status === 'pending_upload' || it.duplicate_of || waitingNotice ? 'text-warning' : 'text-danger') + ' font-weight-bold" style="white-space: pre-wrap; word-break: break-all;"><i class="fa fa-exclamation-triangle mr-1"></i>' + queue_escape_html(it.error_message) + '</div>' : '';
+  var completed = it.status === 'completed';
+  var addedTime = queue_escape_html(it.created_time || '—');
+  var statusTime = queue_escape_html((completed ? it.completed_time : it.updated_time) || '—');
+  var pathDisplay = it.local_path ? '<code style="white-space: pre-wrap;">' + queue_escape_html(it.local_path) + '</code>' : '<span class="text-muted">-</span>';
+
+  var detailHtml = '';
+
+  // 1행: 피드명 + 제목
+  detailHtml += '<div class="mb-1" style="word-break: break-all;">';
+  detailHtml += '  <span class="badge badge-dark mr-1">' + (it.feed_name || 'Feed') + '</span>';
+  detailHtml += '  <strong style="font-size: 0.95rem;">' + it.title + '</strong>';
+  detailHtml += '</div>';
+
+  // 2행: 파일명 (용량) + 저장 경로
+  var fsizeText = it.file_size ? ' (' + format_bytes(it.file_size) + ')' : '';
+  var nameAndSize = it.file_name
+    ? '<span class="font-weight-bold text-info mr-2"><i class="fa fa-folder-open-o mr-1"></i>' + it.file_name + fsizeText + '</span>'
+    : (fsizeText ? '<span class="badge badge-secondary mr-2"><i class="fa fa-database mr-1"></i>' + format_bytes(it.file_size) + '</span>' : '');
+
+  detailHtml += '<div class="queue-file-location small text-muted d-flex align-items-center flex-wrap" style="line-height: 1.5;">';
+  detailHtml += '  <div class="d-inline-flex align-items-center flex-wrap mr-2">';
+  detailHtml +=      nameAndSize;
+  detailHtml += '    <span class="mr-2"><i class="fa fa-hdd-o mr-1"></i>' + pathDisplay + '</span>';
+  detailHtml += '  </div>';
+  detailHtml += '</div>';
+
+  detailHtml += errorMsg;
+
+  str += '  <td class="font-weight-bold">' + it.id + '</td>';
+  str += '  <td>' + statusBadge + engineInfo + '</td>';
+  str += '  <td class="text-left">' + detailHtml;
+  str += '    <div class="queue-item-actions d-flex flex-wrap align-items-center mt-2 pt-1">';
+  str += '      <span class="small text-muted mr-2">';
+  str += '<span class="d-inline-block text-nowrap"><i class="fa fa-clock-o mr-1"></i>추가: ' + addedTime + '</span> ';
+  str += '<span class="d-inline-block text-nowrap">· ' + (completed ? '완료: ' : '갱신: ') + statusTime + '</span></span>';
+  str += '      <div class="queue-item-buttons d-flex flex-wrap justify-content-end ml-auto">';
+  if (it.status !== 'blocked') {
+    str += download_action_button(it, 'btn_list_action');
+    str += '      <button type="button" class="btn btn-sm btn-success text-white btn_list_action" data-action="force_complete" data-id="' + it.id + '">완료</button>';
+    str += '      <button type="button" class="btn btn-sm btn-secondary text-white btn_list_action" data-action="force_fail" data-id="' + it.id + '">실패</button>';
+  }
+  str += redownload_button(it, 'btn_list_action');
+  str += stop_transfer_button(it, 'btn_list_action');
+  str += '      <button type="button" class="btn btn-sm btn-danger text-white btn_list_action" data-action="delete" data-id="' + it.id + '">삭제</button>';
+  if (it.status !== 'blocked') str += '      <button type="button" class="btn btn-sm btn-outline-danger btn_list_action" data-action="block" data-id="' + it.id + '">중단·차단</button>';
+  else str += '      <button type="button" class="btn btn-sm btn-outline-danger blacklist_open_btn">차단 관리</button>';
+  str += '      </div>';
+  str += '    </div>';
+  str += '  </td>';
+  return str;
+}
+
 function make_list(list) {
   cached_download_list = list || [];
   var tbody = $('#download_list_tbody');
   if (!tbody.length) return;
-  if (!list || list.length === 0) {
-    tbody.html('<tr><td colspan="3" class="py-4 text-muted">검색 조건에 일치하는 다운로드 이력이 없습니다.</td></tr>');
-    restore_download_list_scroll();
+  tbody.html(cached_download_list.map(function (item) {
+    return '<tr data-download-id="' + queue_escape_html(item.id) + '">' + download_list_row_html(item) + '</tr>';
+  }).join('') || download_list_empty_row);
+  restore_download_list_scroll();
+}
+
+function update_download_list_rows(tbody, list) {
+  var previous = new Map(cached_download_list.map(function (item) { return [String(item.id), item]; }));
+  cached_download_list = list;
+  if (!list.length) {
+    if (!tbody.firstElementChild || !tbody.firstElementChild.hasAttribute('data-download-empty')) tbody.innerHTML = download_list_empty_row;
     return;
   }
 
-  var str = '';
-  for (var i = 0; i < list.length; i++) {
-    var it = list[i];
-    var statusBadge = '';
-    if (it.status === 'completed') statusBadge = it.duplicate_of ? '<span class="badge badge-warning">중복 · 전송 생략</span>' : '<span class="badge badge-success">최종 완료</span>';
-    else if (it.status === 'downloading') statusBadge = '<span class="badge badge-primary">다운로드</span>';
-    else if (it.status === 'pending') statusBadge = '<span class="badge badge-warning">대기 (Pending)</span>';
-    else if (it.status === 'cancelled') statusBadge = '<span class="badge badge-secondary">삭제/취소</span>';
-    else if (it.status === 'pending_local_staging' || it.status === 'local_staging') statusBadge = '<span class="badge badge-info">로컬 스테이징</span>';
-    else if (it.status === 'pending_relay') statusBadge = '<span class="badge badge-warning">원격 릴레이 대기</span>';
-    else if (it.status === 'relay_transferring') statusBadge = '<span class="badge badge-primary">원격 릴레이 전송 중</span>';
-    else if (it.status === 'downloaded') statusBadge = '<span class="badge badge-success">' + downloaded_source_label(it) + ' · 이송 대기</span>';
-    else if (it.status === 'pending_upload') statusBadge = '<span class="badge badge-warning">' + pending_upload_label(it) + '</span>';
-    else if (it.status === 'uploading') statusBadge = '<span class="badge badge-primary">업로드 중</span>';
-    else if (it.status === 'waiting_transporter') statusBadge = '<span class="badge badge-warning">이송 설정 복구 대기</span>';
-    else if (it.status === 'move_failed') statusBadge = it.successful ? '<span class="badge badge-success">소스 없음 · 성공 종료 (move_failed)</span>' : '<span class="badge badge-warning">이동 실패</span>';
-    else if (it.status === 'failed') statusBadge = '<span class="badge badge-danger">실패</span>';
-    else if (it.status === 'blocked') statusBadge = '<span class="badge badge-danger">차단</span>';
-    else statusBadge = '<span class="badge badge-secondary">' + it.status + '</span>';
-
-    var engineInfo = it.current_engine_name ? '<br><small class="text-muted">엔진: ' + it.current_engine_name + '</small>' : '';
-    var waitingNotice = (it.status === 'pending' && /현재 엔진 재연결 대기|접수 여부 불명/.test(it.error_message || '')) ||
-      (it.status === 'downloading' && (it.error_message || '').indexOf('PikPak 다운로드 완료 · 파일 경로 확인 대기:') === 0);
-    var errorMsg = it.error_message ? '<div class="mt-1 small ' + (it.status === 'pending_upload' || it.duplicate_of || waitingNotice ? 'text-warning' : 'text-danger') + ' font-weight-bold"><i class="fa fa-exclamation-triangle mr-1"></i>' + it.error_message + '</div>' : '';
-    var timeStr = it.completed_time || it.updated_time || it.created_time || '';
-    var pathDisplay = it.local_path ? '<code>' + it.local_path + '</code>' : '<span class="text-muted">-</span>';
-
-    var detailHtml = '';
-
-    // 1행: 피드명 + 제목
-    detailHtml += '<div class="mb-1" style="word-break: break-all;">';
-    detailHtml += '  <span class="badge badge-dark mr-1">' + (it.feed_name || 'Feed') + '</span>';
-    detailHtml += '  <strong style="font-size: 0.95rem;">' + it.title + '</strong>';
-    detailHtml += '</div>';
-
-    // 2행: 파일명 (용량) + 저장 경로
-    var fsizeText = it.file_size ? ' (' + format_bytes(it.file_size) + ')' : '';
-    var nameAndSize = it.file_name
-      ? '<span class="font-weight-bold text-info mr-2"><i class="fa fa-folder-open-o mr-1"></i>' + it.file_name + fsizeText + '</span>'
-      : (fsizeText ? '<span class="badge badge-secondary mr-2"><i class="fa fa-database mr-1"></i>' + format_bytes(it.file_size) + '</span>' : '');
-
-    detailHtml += '<div class="queue-file-location small text-muted d-flex align-items-center flex-wrap" style="line-height: 1.5;">';
-    detailHtml += '  <div class="d-inline-flex align-items-center flex-wrap mr-2">';
-    detailHtml +=      nameAndSize;
-    detailHtml += '    <span class="mr-2"><i class="fa fa-hdd-o mr-1"></i>' + pathDisplay + '</span>';
-    detailHtml += '  </div>';
-    detailHtml += '</div>';
-
-    detailHtml += errorMsg;
-
-    str += '<tr>';
-    str += '  <td class="font-weight-bold">' + it.id + '</td>';
-    str += '  <td>' + statusBadge + engineInfo + '</td>';
-    str += '  <td class="text-left">' + detailHtml;
-    str += '    <div class="queue-item-actions d-flex flex-wrap align-items-center mt-2 pt-1">';
-    str += '      <span class="small text-muted text-nowrap mr-2"><i class="fa fa-clock-o mr-1"></i>' + timeStr + '</span>';
-    str += '      <div class="queue-item-buttons d-flex flex-wrap justify-content-end ml-auto">';
-    if (it.status !== 'blocked') {
-    str += '      <button type="button" class="btn btn-sm btn-warning text-dark font-weight-bold btn_list_action" data-action="retry" data-id="' + it.id + '" title="현재 전송 단계 또는 보존된 로컬 파일부터 재개합니다.">재시도</button>';
-    str += '      <button type="button" class="btn btn-sm btn-success text-white btn_list_action" data-action="force_complete" data-id="' + it.id + '">완료</button>';
-    str += '      <button type="button" class="btn btn-sm btn-secondary text-white btn_list_action" data-action="force_fail" data-id="' + it.id + '">실패</button>';
+  var ids = new Set(list.map(function (item) { return String(item.id); }));
+  var rows = new Map();
+  Array.from(tbody.children).forEach(function (row) {
+    var id = row.getAttribute('data-download-id');
+    if (ids.has(id)) rows.set(id, row);
+    else row.remove();
+  });
+  var next = tbody.firstElementChild;
+  list.forEach(function (item) {
+    var id = String(item.id);
+    var row = rows.get(id);
+    var before = previous.get(id);
+    var html = download_list_row_html(item);
+    if (!row) {
+      row = document.createElement('tr');
+      row.setAttribute('data-download-id', id);
+      row.innerHTML = html;
+    } else if (!before || download_list_row_html(before) !== html) {
+      row.innerHTML = html;
     }
-    str += redownload_button(it, 'btn_list_action');
-    str += '      <button type="button" class="btn btn-sm btn-danger text-white btn_list_action" data-action="delete" data-id="' + it.id + '">삭제</button>';
-    if (it.status !== 'blocked') str += '      <button type="button" class="btn btn-sm btn-outline-danger btn_list_action" data-action="block" data-id="' + it.id + '">중단·차단</button>';
-    else str += '      <button type="button" class="btn btn-sm btn-outline-danger blacklist_open_btn">차단 관리</button>';
-    str += '      </div>';
-    str += '    </div>';
-    str += '  </td>';
-    str += '</tr>';
-  }
-  tbody.html(str);
-  restore_download_list_scroll();
+    if (row !== next) tbody.insertBefore(row, next);
+    next = row.nextElementSibling;
+  });
 }
 
 function set_download_search_scope(value) {
@@ -1467,19 +1713,162 @@ $('#search_word').keydown(function (e) {
   }
 });
 
-$('#modal_retry_profile_select').change(function () {
-  var pName = $(this).val();
-  var pObj = cached_download_profiles.find(function (p) { return p.name === pName; });
-  if (pObj) {
-    var chainStr = (pObj.priority_chain || []).join(' -> ') || '(비어있음)';
-    var destStr = (pObj.priority_chain || []).map(function (engine) { return engine + ': ' + (ui_profile_destination(pObj, engine).type || '미설정'); }).join(' / ');
+var download_retry_modal = null;
+var download_retry_submitting = false;
 
-    $('#modal_retry_chain_preview').text(chainStr);
-    $('#modal_retry_dest_preview').text(destStr);
-  } else {
-    $('#modal_retry_chain_preview').text('(기본 활성 다운로더 전체)');
-    $('#modal_retry_dest_preview').text('local (로컬 디스크 보존)');
+function render_redownload_chain(modal) {
+  var rows = modal.chain.map(function (engine, index) {
+    return '<tr><td>' + (index + 1) + '</td><td class="text-break">' + queue_escape_html(engine) +
+      '</td><td><div class="btn-group btn-group-sm">' +
+      '<button type="button" class="btn btn-secondary redownload-chain-action" data-index="' + index + '" data-dir="up" aria-label="위로"' + (index === 0 ? ' disabled' : '') + '>▲</button>' +
+      '<button type="button" class="btn btn-secondary redownload-chain-action" data-index="' + index + '" data-dir="down" aria-label="아래로"' + (index === modal.chain.length - 1 ? ' disabled' : '') + '>▼</button>' +
+      '<button type="button" class="btn btn-danger redownload-chain-action" data-index="' + index + '">제외</button></div></td></tr>';
+  });
+  $('#modal_retry_engine_rows').html(rows.join(''));
+  var pikpakAvailable = current_downloaders.some(function (engine) {
+    return engine.engine_type === 'pikpak' && !engine.auto_disabled &&
+      ['false', 'off', '0', ''].indexOf(String(engine.enabled).trim().toLowerCase()) !== -1 &&
+      modal.chain.some(function (name) { return name.trim().toLowerCase() === engine.name.trim().toLowerCase(); });
+  });
+  $('#modal_retry_pikpak_option').toggle(pikpakAvailable);
+  var pikpakOption = $('#modal_retry_pikpak_vip_override').prop('disabled', !pikpakAvailable);
+  if (!pikpakAvailable) pikpakOption.prop('checked', false);
+  $('#modal_retry_chain_preview').text(modal.chain.join(' → ') || (modal.profile ? '엔진을 1개 이상 추가해주세요.' : '프로필을 선택하세요'));
+  $('#modal_retry_add_engine').prop('disabled', !modal.ready || !modal.profile);
+  $('#btn_confirm_retry_execute').prop('disabled', !modal.ready || !modal.chain.length || download_retry_submitting);
+}
+
+function open_download_retry_modal(item, action) {
+  if (download_retry_submitting) return;
+  var redownload = action === 'redownload';
+  var modal = {action: action, id: item.id, item: item, profiles: [], chain: []};
+  download_retry_modal = modal;
+  $('#modal_retry_item_title').text(item.title || ('ID: ' + item.id));
+  $('#modal_retry_title').text(redownload ? '다시 받기' : '다운로드 초기화');
+  $('#modal_retry_execute_label').text(redownload ? '다시 받기' : '초기화');
+  $('#modal_retry_initialize_help').toggle(!redownload);
+  $('#modal_retry_redownload_help').toggle(redownload);
+  $('#modal_retry_redownload_options').toggle(redownload);
+  $('#modal_retry_pikpak_option').toggle(false);
+  $('#modal_retry_pikpak_vip_override').prop('checked', false).prop('disabled', true);
+  if (redownload) {
+    $('#modal_retry_keep_remote').prop('checked', false);
+    $('#modal_retry_delete_remote').prop('checked', true);
+    $('#modal_retry_engine, #modal_retry_engine_rows').empty();
+    $('#modal_retry_add_engine').prop('disabled', true);
   }
+  var finished = ['completed', 'failed', 'cancelled', 'blocked'].indexOf(item.status) !== -1;
+  $('#modal_retry_redownload_intro').text(finished
+    ? '이 항목을 처음부터 다시 다운로드할 수 있도록 준비합니다.'
+    : '실행 중인 업로드·전송이 있으면 종료를 확인한 뒤 처음부터 다시 받기를 준비합니다.');
+  var select = $('#modal_retry_profile_select');
+  select.empty().prop('disabled', true);
+  $('#modal_retry_profile_status').text('현재 프로필을 불러오는 중…');
+  $('#modal_retry_chain_preview, #modal_retry_dest_preview').text('—');
+  $('#btn_confirm_retry_execute').prop('disabled', true);
+  $('#download_retry_modal').modal('show');
+
+  function populate(profiles, failed) {
+    if (download_retry_modal !== modal) return;
+    modal.profiles = profiles;
+    select.append('<option value="">' + (redownload ? '프로필을 선택하세요' : '현재 프로필·우선순위 유지') + '</option>');
+    profiles.forEach(function (profile) {
+      select.append('<option value="' + queue_escape_html(profile.name) + '">' + queue_escape_html(profile.name) + '</option>');
+    });
+    var preferred = ((item.upload_state || {}).routing || {}).profile_name;
+    if (redownload && preferred === undefined && item.feed_name) {
+      var feed = item.feed_name.trim().toLowerCase();
+      var match = profiles.find(function (profile) {
+        return (profile.feeds || []).some(function (name) {
+          return ['*', feed].indexOf(String(name).trim().toLowerCase()) !== -1;
+        });
+      });
+      preferred = match && match.name;
+    }
+    modal.originalProfile = preferred;
+    modal.ready = !redownload || profiles.length > 0;
+    if (redownload) {
+      var engines = $('#modal_retry_engine');
+      current_downloaders.forEach(function (engine) {
+        var name = queue_escape_html(engine.name);
+        engines.append('<option value="' + name + '">' + name + '</option>');
+      });
+    } else $('#btn_confirm_retry_execute').prop('disabled', !modal.ready);
+    select.val(redownload && profiles.some(function (profile) { return profile.name === preferred; }) ? preferred : '');
+    select.prop('disabled', false).trigger('change');
+    $('#modal_retry_profile_status').text(failed ? '현재 프로필을 불러오지 못했습니다.' :
+      (redownload && profiles.length === 0 ? '저장된 다운로드 프로필이 없습니다.' : ''));
+  }
+  load_retry_profiles(function (profiles) { populate(profiles, false); }, function () { populate([], true); });
+}
+
+$('#download_retry_modal').on('hidden.bs.modal', function () {
+  download_retry_modal = null;
+});
+
+$('#modal_retry_profile_select').change(function () {
+  var modal = download_retry_modal;
+  if (!modal) return;
+  var pName = $(this).val();
+  var pObj = modal.profiles.find(function (p) { return p.name === pName; });
+  var redownload = modal.action === 'redownload';
+  if (redownload) {
+    modal.profile = pObj;
+    modal.chain = ((pObj || {}).priority_chain || []).slice();
+    render_redownload_chain(modal);
+  }
+  if (pObj) {
+    var profileChain = pObj.priority_chain || [];
+    var engines = redownload ? [profileChain[0] || ''] : profileChain;
+    var override = redownload && pName === modal.originalProfile && ((modal.item.upload_state || {}).routing || {}).destination;
+    var destStr = engines.map(function (engine) {
+      var dest = override || ui_profile_destination(pObj, engine);
+      var path = dest.complete_path;
+      if (dest.type === 'local' && (path == null || (typeof path === 'string' && !path.trim()))) {
+        var config = current_downloaders.find(function (d) {
+          return String(d.name).trim().toLowerCase() === String(engine).trim().toLowerCase();
+        }) || {};
+        var root = 'complete_root' in config ? config.complete_root : configured_upload_roots.complete_root;
+        var folder = ui_profile_folder(pObj);
+        path = ((redownload && config.engine_type === 'cd2') || ui_relative_path_error(root) || ui_relative_path_error(folder, true)) ? '' : root + '/' + folder;
+      }
+      return engine + ': ' + (dest.type || '미설정') + (path && !dest._path_error ? ' · ' + path : '');
+    }).join(' / ');
+
+    if (!redownload) $('#modal_retry_chain_preview').text(profileChain.join(' -> ') || '(비어있음)');
+    $('#modal_retry_dest_preview').text(destStr);
+  } else if (modal.action === 'retry') {
+    $('#modal_retry_chain_preview').text('(현재 프로필·우선순위 유지)');
+    $('#modal_retry_dest_preview').text('(기존 목적지 설정 유지)');
+  } else {
+    $('#modal_retry_chain_preview').text('프로필을 선택하세요');
+    $('#modal_retry_dest_preview').text('—');
+  }
+});
+
+$(document).on('click', '#modal_retry_add_engine', function () {
+  var modal = download_retry_modal;
+  if (!modal || modal.action !== 'redownload' || !modal.ready || !modal.profile || download_retry_submitting) return;
+  var engine = $('#modal_retry_engine').val();
+  if (!engine || modal.chain.some(function (name) { return name.trim().toLowerCase() === engine.trim().toLowerCase(); })) return;
+  modal.chain.push(engine);
+  render_redownload_chain(modal);
+});
+$(document).on('click', '.redownload-chain-action', function () {
+  var modal = download_retry_modal;
+  if (!modal || modal.action !== 'redownload' || !modal.ready || download_retry_submitting) return;
+  var index = Number($(this).data('index'));
+  if (!Number.isInteger(index) || index < 0 || index >= modal.chain.length) return;
+  var direction = $(this).data('dir');
+  if (!direction) modal.chain.splice(index, 1);
+  else {
+    var next = index + (direction === 'up' ? -1 : 1);
+    if (next < 0 || next >= modal.chain.length) return;
+    var engine = modal.chain[index];
+    modal.chain[index] = modal.chain[next];
+    modal.chain[next] = engine;
+  }
+  render_redownload_chain(modal);
 });
 
 $(document).on('click', '.btn_list_action', function (e) {
@@ -1488,35 +1877,13 @@ $(document).on('click', '.btn_list_action', function (e) {
   var id = $(this).data('id');
   var item = cached_download_list.find(function (x) { return String(x.id) === String(id); });
   var titleText = item ? item.title : ('ID: ' + id);
-  var targetRow = $(this).closest('tr');
   var actionButton = $(this);
-  if (act === 'redownload' && (actionButton.prop('disabled') || !confirm_redownload())) return;
-  if (act === 'redownload') actionButton.prop('disabled', true);
-
-  if (act === 'retry') {
-    $('#modal_retry_item_id').val(id);
-    $('#modal_retry_item_title').text(titleText);
-
-    var pSelect = $('#modal_retry_profile_select');
-    pSelect.empty();
-    if (cached_download_profiles && cached_download_profiles.length > 0) {
-      for (var i = 0; i < cached_download_profiles.length; i++) {
-        var p = cached_download_profiles[i];
-        pSelect.append('<option value="' + p.name + '">' + p.name + '</option>');
-      }
-      if (item && item.feed_name) {
-        var matchP = cached_download_profiles.find(function (p) {
-          return (p.feeds || []).indexOf(item.feed_name) !== -1 || (p.feeds || []).indexOf('*') !== -1;
-        });
-        if (matchP) pSelect.val(matchP.name);
-      }
-    } else {
-      pSelect.append('<option value="">-- 기본 다운로더 전체 사용 --</option>');
-    }
-    pSelect.trigger('change');
-    $('#download_retry_modal').modal('show');
+  if (act === 'redownload' || (act === 'retry' && actionButton.data('role') === 'initialize')) {
+    if (item) open_download_retry_modal(item, act);
     return;
   }
+  if (act === 'stop_transfer' && (actionButton.prop('disabled') || !confirm_stop_transfer())) return;
+  if (act === 'stop_transfer') actionButton.prop('disabled', true);
 
   if (act === 'block' && !confirm('전송을 즉시 중단하고 이 콘텐츠를 차단하시겠습니까?\n로컬 스테이징과 원격 임시 업로드 파일도 삭제합니다.')) return;
   if (act === 'force_complete') {
@@ -1525,26 +1892,21 @@ $(document).on('click', '.btn_list_action', function (e) {
     if (!confirm('[' + id + '번 항목]\n"' + titleText + '"\n\n해당 작업을 완전히 삭제하시겠습니까?')) return;
   }
 
+  var refreshList = capture_download_list_action_refresh();
   notify('작업 요청 중...', 'info');
   $.ajax({
     url: '/' + package_name + '/ajax/' + sub + '/item_action',
     type: 'POST',
     data: { action: act, id: id },
     dataType: 'json',
-    complete: function () { if (act === 'redownload') actionButton.prop('disabled', false); },
+    complete: function () { if (act === 'stop_transfer') actionButton.prop('disabled', false); },
     success: function (data) {
       if (data.ret === 'success') {
-        notify(data.msg || '작업이 처리되었습니다.', 'success');
-        if (act === 'delete' && targetRow.length > 0) {
-          targetRow.fadeOut(200, function () {
-            $(this).remove();
-            window.globalRequestSearch(null, true);
-          });
-        } else {
-          window.globalRequestSearch(null, true);
-        }
+        notify(data.msg || '작업이 처리되었습니다.', data.warning ? 'warning' : 'success');
+        refreshList();
       } else {
         notify(data.msg || '실패', 'warning');
+        if (act === 'stop_transfer') refreshList();
       }
     }
   });
@@ -1552,27 +1914,56 @@ $(document).on('click', '.btn_list_action', function (e) {
 
 $(document).on('click', '#btn_confirm_retry_execute', function (e) {
   e.preventDefault();
-  var id = $('#modal_retry_item_id').val();
+  var modal = download_retry_modal;
+  if (!modal || !modal.ready || download_retry_submitting) return;
+  var redownload = modal.action === 'redownload';
   var pName = $('#modal_retry_profile_select').val();
+  if (redownload && !modal.profiles.some(function (profile) { return profile.name === pName; })) {
+    notify('현재 설정에 있는 다운로드 프로필을 선택해주세요.', 'warning');
+    return;
+  }
 
-  notify('다운로드 재시도 등록 중...', 'info');
+  var data = {action: modal.action, id: modal.id, profile_name: pName};
+  if (redownload) {
+    if (!modal.chain.length) return;
+    var deleteRemote = $('#modal_retry_delete_remote').is(':checked');
+    if (deleteRemote) {
+      var targets = [modal.item.current_engine_name].concat(modal.item.priority_chain || [], modal.chain).filter(Boolean);
+      var names = Array.from(new Set(targets)).join(', ');
+      if (!window.confirm('기존 원격 작업의 삭제를 시도한 뒤 다시 받을까요?\n대상 엔진: ' + names)) return;
+    }
+    data.engine_chain = JSON.stringify(modal.chain);
+    data.delete_remote = deleteRemote ? 'true' : 'false';
+    var pikpakOption = $('#modal_retry_pikpak_vip_override');
+    if (!pikpakOption.prop('disabled') && pikpakOption.is(':checked')) data.pikpak_vip_override = 'true';
+  }
+  download_retry_submitting = true;
+  var button = $(this).prop('disabled', true);
+  var fromQueue = $('#active_queue_tbody').length > 0;
+  var generation = queue_page_generation;
+  var refreshItems = fromQueue ? request_active_queue : capture_download_list_action_refresh();
+  notify(redownload ? '다시 받기를 준비합니다…' : '기존 작업·다운로드 결과 정리 및 초기화 중...', 'info');
   $.ajax({
     url: '/' + package_name + '/ajax/' + sub + '/item_action',
     type: 'POST',
-    data: {
-      action: 'retry',
-      id: id,
-      profile_name: pName
-    },
+    data: data,
     dataType: 'json',
+    complete: function () {
+      download_retry_submitting = false;
+      button.prop('disabled', redownload && !modal.chain.length);
+    },
     success: function (data) {
+      if (fromQueue && (queue_page_closed || generation !== queue_page_generation)) return;
       if (data.ret === 'success') {
-        notify(data.msg || '재시도 대기열에 등록되었습니다.', 'success');
+        notify(data.msg || (redownload ? '다시 받기를 준비했습니다.' : '초기화했습니다.'), data.warning ? 'warning' : 'success');
         $('#download_retry_modal').modal('hide');
-        window.globalRequestSearch(null, true);
+        refreshItems();
       } else {
-        notify(data.msg || '재시도 실패', 'warning');
+        notify(data.msg || (redownload ? '다시 받기 준비 실패' : '초기화 실패'), 'warning');
       }
+    },
+    error: function () {
+      notify('작업 요청 결과를 확인하지 못했습니다.', 'warning');
     }
   });
 });
@@ -1708,11 +2099,12 @@ function render_downloaders(data) {
     if (item.engine_type === 'qbittorrent') {
       connDetail = 'URL: ' + (item.url || '-') + ' | 저장: ' + (item.save_path || '-');
     } else if (item.engine_type === 'cd2') {
-      connDetail = 'CD2: ' + (item.cd2_addr || '127.0.0.1') + ':' + (item.cd2_port || 19798) + ' | 마운트: ' + (item.cd2_mount_path || '-');
+      connDetail = 'CD2 API: ' + (item.cd2_addr || '127.0.0.1') + ':' + (item.cd2_port || 19798) +
+        ' | WebDAV 리모트: ' + queue_escape_html(String(item.remote_name || '').trim() || 'cd2');
     } else {
       // 커스텀 엔진(AllDebrid, PikPak 등): 식별용 주요 설정값 동적 표시
       var keys = Object.keys(item).filter(function (k) {
-        return ['name', 'engine_type', 'enabled', 'stalled_timeout_hours', 'missing_timeout_hours', 'webdav_failure_timeout_hours', 'default_destination'].indexOf(k) === -1 && !/key|token|secret|password|credential/i.test(k);
+        return ['name', 'engine_type', 'enabled', 'stalled_timeout_hours', 'missing_timeout_hours', 'webdav_failure_timeout_hours', 'default_destination', 'direct_url_transfer', 'direct_url_rclone_fallback', 'cd2_direct_worker'].indexOf(k) === -1 && !/key|token|secret|password|credential/i.test(k);
       });
       connDetail = keys.slice(0, 3).map(function (k) {
         var val = item[k];
@@ -1721,9 +2113,17 @@ function render_downloaders(data) {
       }).join(' | ') || '-';
     }
 
+    var typeLabel = item.engine_type === 'cd2' ? '115 클라우드 (CD2 연동)' : item.engine_type;
+    var schema = available_engine_schemas.find(function (entry) { return entry.engine_id === item.engine_type; });
+    var hasDirectURL = schema && (schema.config_schema || []).some(function (entry) { return entry.name === 'direct_url_transfer'; });
+    if (hasDirectURL) {
+      var legacyWorkerOnly = item.engine_type === 'cd2' && item.direct_url_transfer === undefined && item.cd2_direct_worker !== undefined && item.cd2_direct_worker !== null && downloader_enabled(item.cd2_direct_worker);
+      var mode = legacyWorkerOnly ? '115open URL (기존 워커 전용)' : ((item.direct_url_transfer !== undefined && downloader_enabled(item.direct_url_transfer)) ? 'HTTP(S) 직접 URL' : (item.engine_type === 'cd2' ? 'WebDAV 리모트' : '기존 Rclone/마운트'));
+      connDetail += '<br>원본 전송: ' + mode;
+    }
     str += '<tr>';
-    str += '  <td class="font-weight-bold">' + item.name + '</td>';
-    str += '  <td><span class="badge badge-info">' + item.engine_type + '</span><br><small>기본 목적지: ' + queue_escape_html((item.default_destination || {}).type || '미설정') + '</small></td>';
+    str += '  <td class="font-weight-bold">' + queue_escape_html(item.name) + '</td>';
+    str += '  <td><span class="badge badge-info">' + queue_escape_html(typeLabel) + '</span><br><small>기본 목적지: ' + queue_escape_html((item.default_destination || {}).type || '미설정') + '</small></td>';
     str += '  <td>' + statusBadge + '<br><small class="text-muted">' + timeoutStr + '</small></td>';
     str += '  <td class="text-left small">' + connDetail + '</td>';
     str += '  <td>';
@@ -1770,20 +2170,37 @@ function render_dynamic_engine_fields(engine_id, current_values) {
   for (var i = 0; i < fields.length; i++) {
     var f = fields[i];
     var val = (current_values && current_values[f.name] !== undefined) ? current_values[f.name] : (f.default !== undefined ? f.default : '');
+    if (engine_id === 'cd2' && f.name === 'direct_url_transfer' && current_values && current_values.direct_url_transfer === undefined) {
+      val = ['true', '1', 'on'].indexOf(String(current_values.cd2_direct_worker).toLowerCase()) >= 0;
+    }
     if ((!current_values || current_values[f.name] === undefined) && f.name === 'use_impersonate') {
       val = $('#download_gdrive_use_impersonate').is(':checked');
     }
     var ph = f.placeholder || '';
     var descHtml = f.desc ? '<small class="form-text text-muted">' + f.desc + '</small>' : '';
 
-    html += '<div class="form-group row mb-2">';
-    html += '  <label class="col-sm-3 col-form-label text-right font-weight-bold">' + f.label + '</label>';
-    html += '  <div class="col-sm-9">';
+    var stacked = f.name === 'direct_url_rclone_fallback';
+    var cd2Fallback = stacked && engine_id === 'cd2';
+    html += '<div class="form-group ' + (stacked && !cd2Fallback ? 'pl-3' : 'row') + ' mb-2"' +
+      (f.depends_on ? ' data-engine-depends-on="' + f.depends_on + '"' : '') + '>';
+    if (stacked) {
+      if (cd2Fallback) html += '  <div class="col-sm-9 offset-sm-3">';
+      html += '  <label for="dl_field_direct_url_rclone_fallback" class="d-block col-form-label text-left text-wrap font-weight-bold">↳ ' +
+        f.label + '</label>';
+      html += '  <div>';
+    } else {
+      html += '  <label class="col-sm-3 col-form-label text-right font-weight-bold">' +
+        (f.depends_on ? '<span class="ml-3">↳ </span>' : '') + f.label + '</label>';
+      html += '  <div class="col-sm-9">';
+    }
 
     if (f.type === 'checkbox') {
       var isChk = (val === true || val === 'true' || val === 'On' || val === 'on') ? 'checked' : '';
-      if (engine_id === 'pikpak' && f.name === 'cached_only') {
+      if ((engine_id === 'pikpak' && f.name === 'cached_only') || f.name === 'direct_url_rclone_fallback') {
         isChk = ['false', '0', 'off', 'no'].indexOf(String(val).trim().toLowerCase()) < 0 ? 'checked' : '';
+      }
+      if (f.name === 'direct_url_transfer') {
+        isChk = ['true', 'on', '1'].indexOf(String(val).toLowerCase()) >= 0 ? 'checked' : '';
       }
       html += '    <div><input type="checkbox" id="dl_field_' + f.name + '" data-toggle="toggle" data-on="On" data-off="Off" data-size="small" ' + isChk + '></div>';
     } else if (f.type === 'number') {
@@ -1803,6 +2220,7 @@ function render_dynamic_engine_fields(engine_id, current_values) {
 
     html += descHtml;
     html += '  </div>';
+    if (cd2Fallback) html += '  </div>';
     html += '</div>';
   }
   container.html(html);
@@ -1810,10 +2228,22 @@ function render_dynamic_engine_fields(engine_id, current_values) {
   try {
     container.find('input[data-toggle="toggle"]').bootstrapToggle();
   } catch (err) {}
+  container.find('[data-engine-depends-on]').each(function () {
+    var row = $(this);
+    var parent = container.find('#dl_field_' + row.attr('data-engine-depends-on'));
+    function refresh() { row.toggle(parent.is(':checked')); }
+    parent.on('change', refresh);
+    refresh();
+  });
 }
 
 $('#dl_engine_type').change(function () {
   render_dynamic_engine_fields($(this).val(), null);
+  cd2_batch_generation++;
+  clearTimeout(cd2_batch_timer);
+  $('#cd2_completed_batch_btn').toggle(cd2_batch_visible());
+  $('#cd2_completed_batch_status').prop('open', false).hide();
+  if (cd2_batch_visible()) cd2_batch_request('status');
 });
 
 $(document).on('input change', '#dl_field_remote_name, #dl_field_username', function () {
@@ -1866,6 +2296,7 @@ $(document).on('click', '#downloader_add_btn', function (e) {
   update_engine_dest_type_dropdown('local');
   render_dynamic_dest_fields('local', {});
   set_engine_roots({});
+  cd2_batch_reset(null);
 
   $('#downloader_modal').modal('show');
 });
@@ -1894,6 +2325,140 @@ $(document).on('click', '.edit_dl_btn', function (e) {
   });
 });
 
+var cd2_batch_editor = null;
+var cd2_batch_baseline = '';
+var cd2_batch_timer = null;
+var cd2_batch_generation = 0;
+var cd2_batch_running = false;
+var cd2_batch_last_success = null;
+
+function cd2_batch_form_snapshot() {
+  var values = [];
+  $('#downloader_form').find('input, select, textarea').each(function () {
+    if (this.id) values.push([this.id, this.type === 'checkbox' ? $(this).is(':checked') : $(this).val()]);
+  });
+  return JSON.stringify(values);
+}
+
+function cd2_batch_visible() {
+  return !!(cd2_batch_editor && $('#downloader_mode').val() === 'edit' &&
+    cd2_batch_editor.engine_type === 'cd2' && $('#dl_engine_type').val() === 'cd2');
+}
+
+function cd2_batch_reset(item) {
+  clearTimeout(cd2_batch_timer);
+  cd2_batch_generation++;
+  cd2_batch_running = false;
+  cd2_batch_last_success = null;
+  cd2_batch_editor = item || null;
+  cd2_batch_baseline = cd2_batch_form_snapshot();
+  $('#cd2_completed_batch_btn').toggle(cd2_batch_visible()).prop('disabled', false);
+  $('#cd2_completed_batch_status').prop('open', false).hide();
+  $('#cd2_batch_connection').text('');
+  if (cd2_batch_visible()) cd2_batch_request('status');
+}
+
+function cd2_batch_render(job) {
+  if (!job) {
+    cd2_batch_running = false;
+    $('#cd2_completed_batch_btn').prop('disabled', false);
+    $('#cd2_completed_batch_status').hide();
+    return;
+  }
+  cd2_batch_running = ['queued', 'scanning', 'applying', 'cleaning'].indexOf(job.state) >= 0;
+  $('#cd2_completed_batch_btn').prop('disabled', cd2_batch_running);
+  var labels = {queued:'실행 대기', scanning:'실행 중', applying:'실행 중', cleaning:'실행 중',
+    completed:'정상 종료', partial:'부분 처리 종료', failed:'실패로 종료'};
+  var stage = job.stage || {queued:'접수 대기', scanning:'전체 조회', applying:'DB 반영', cleaning:'히스토리 정리'}[job.state] || '최종 결과';
+  var heading = (labels[job.state] || job.state) + ' · ' + stage;
+  if (job.state === 'partial') heading += ' (오류 ' + (job.errors || 0) + '건·정리 보류 ' + (job.held || 0) + '건)';
+  $('#cd2_batch_heading').text(heading).toggleClass('text-danger', job.state === 'failed')
+    .toggleClass('text-warning', job.state === 'partial').toggleClass('text-success', job.state === 'completed');
+  $('#cd2_batch_job').text('작업 ID: ' + job.job_id);
+  function progress(key, label, value, total, unit, active, done) {
+    value = Number(value) || 0; total = Number(total) || 0;
+    var percent = total > 0 ? Math.min(100, Math.max(0, value * 100 / total)) : 0;
+    var state = done ? '완료' : active && cd2_batch_running ? '진행 중' : value ? '중단/대기' : '대기';
+    var text = label + ' · ' + state + ' · ' + value + '/' + total + unit + ' ' + percent.toFixed(1) + '%';
+    if (key === 'cleanup' && total === 0) text = label + ' · ' + (job.apply_done || done ? '삭제 대상 없음' : '대상 확정 대기');
+    $('#cd2_batch_' + key + '_label').text(text);
+    $('#cd2_batch_' + key + '_bar').css('width', percent + '%')
+      .attr('aria-valuenow', percent.toFixed(1)).attr('aria-valuetext', text)
+      .toggleClass('progress-bar-striped progress-bar-animated', !!(active && cd2_batch_running))
+      .toggleClass('bg-success', !!done).toggleClass('bg-warning', !done && !cd2_batch_running && value > 0);
+  }
+  progress('scan', '전체 조회', job.page, job.pages, '페이지', job.state === 'scanning', job.scan_done);
+  progress('apply', 'DB 연계/상태 인계', job.processed_completed, job.remote_completed, '건', job.state === 'applying', job.apply_done);
+  progress('cleanup', '히스토리 삭제 요청', job.cleanup_processed, job.cleanup_total, '건', job.state === 'cleaning', job.cleanup_done);
+  var fields = [['page','현재 페이지'], ['pages','예상 총 페이지'], ['scanned','조회'],
+    ['remote_completed','원격 완료'], ['matched','DB 매칭'], ['applied','다음 단계 인계'],
+    ['already_completed','기존 최종 완료'], ['cleanup_total','삭제 요청 대상'],
+    job.cleanup_accepted == null ? ['deleted','과거 삭제 확인'] : ['cleanup_accepted','삭제 요청 수락'],
+    ['external','외부/수동 완료'], ['ambiguous','식별/연계 충돌'], ['held','인계 보류'], ['cleanup_failed','요청 실패'], ['errors','오류']];
+  $('#cd2_batch_summary').html(fields.map(function (f) {
+    return '<div class="col-6 col-sm-4 px-1">' + f[1] + ': ' + (Number(job[f[0]]) || 0) + '</div>';
+  }).join(''));
+  $('#cd2_batch_reason').text('115 클라우드의 CD2 작업 완료는 Feeder 최종 보관 완료와 다릅니다. 삭제 요청 수락은 원격 작업 이력 소멸 확인이 아닙니다. ' + (job.reason || '전체 중단 상태를 유지합니다.'));
+  function stamp(value) { return value ? new Date(value * 1000).toLocaleString('sv-SE') : '—'; }
+  $('#cd2_batch_times').text('시작: ' + stamp(job.created_at) + ' · 최근 처리: ' + stamp(job.updated_at) +
+    '\n종료: ' + stamp(job.finished_at) + ' · 마지막 상태 수신: ' + stamp(cd2_batch_last_success));
+  $('#cd2_batch_holds').text(Object.keys(job.hold_reason_counts || {}).map(function (reason) {
+    return reason + ': ' + job.hold_reason_counts[reason] + '건';
+  }).join('\n') || '보류 사유 없음');
+  $('#cd2_batch_errors').text((job.error_details || []).slice(-5).map(function (detail) {
+    return detail.stage + ' · 항목 ' + (detail.item_id || '—') + ' · 해시 ' + (detail.hash || '—') +
+      ' · ' + detail.kind + ': ' + detail.message;
+  }).join('\n') || '오류 없음');
+  $('#cd2_completed_batch_status').show();
+}
+
+function cd2_batch_request(action) {
+  if (!cd2_batch_visible()) return;
+  clearTimeout(cd2_batch_timer);
+  var generation = cd2_batch_generation;
+  $.ajax({
+    url: '/' + package_name + '/ajax/' + sub + '/cd2_completed_batch_' + action,
+    type: 'POST', dataType: 'json', data: {engine_name: cd2_batch_editor.name},
+    success: function (data) {
+      if (generation !== cd2_batch_generation || !cd2_batch_visible()) return;
+      if (action === 'start') $('#cd2_completed_batch_status').prop('open', true);
+      if (data.ret !== 'success') {
+        $('#cd2_completed_batch_status').show();
+        $('#cd2_batch_connection').text(data.msg || '실행 조건을 확인하세요.');
+        cd2_batch_running = false;
+        $('#cd2_completed_batch_btn').prop('disabled', false);
+        return;
+      }
+      cd2_batch_last_success = Date.now() / 1000;
+      $('#cd2_batch_connection').text('');
+      cd2_batch_render(data.job);
+      if (cd2_batch_running) cd2_batch_timer = setTimeout(function () { cd2_batch_request('status'); }, 2000);
+    },
+    error: function () {
+      if (generation !== cd2_batch_generation) return;
+      if (action === 'start') $('#cd2_completed_batch_status').prop('open', true);
+      $('#cd2_completed_batch_status').show();
+      $('#cd2_batch_connection').text('상태 통신 실패 · 마지막 수신 결과를 유지합니다. 서버 작업은 계속될 수 있으며 재조회 중입니다.');
+      cd2_batch_timer = setTimeout(function () { cd2_batch_request('status'); }, 4000);
+    }
+  });
+}
+
+$(document).on('click', '#cd2_completed_batch_btn', function (e) {
+  e.preventDefault();
+  if (!cd2_batch_visible() || cd2_batch_running) return;
+  if (cd2_batch_form_snapshot() !== cd2_batch_baseline) {
+    notify('미저장 변경이 있습니다. 저장 후 모달을 다시 열어주세요.', 'warning');
+    return;
+  }
+  if (!window.confirm('전체 히스토리를 한 번 조회하고 완료 항목을 Feeder 작업에 연결한 뒤 이력 삭제를 일괄 요청합니다. 외부/수동 완료 이력도 정리하며, 115 원본 파일은 삭제하지 않습니다. 정기 자동 정리 옵션과 조회 페이지 설정은 변경하지 않습니다.\n다운로드 파이프라인이 완전히 중단된 상태에서 실행하며 기존 실행 잠금으로 직렬화합니다. 모달을 닫아도 계속되며 취소 기능은 없습니다.')) return;
+  cd2_batch_running = true;
+  $('#cd2_completed_batch_btn').prop('disabled', true);
+  cd2_batch_request('start');
+});
+
+$('#downloader_modal').on('hidden.bs.modal', function () { cd2_batch_reset(null); });
+
 function open_downloader_editor(item) {
   $('#downloader_modal_title').text('다운로더 엔진 수정: ' + item.name);
   $('#downloader_mode').val('edit');
@@ -1905,6 +2470,7 @@ function open_downloader_editor(item) {
   update_engine_dest_type_dropdown((item.default_destination || {}).type || '');
   render_dynamic_dest_fields((item.default_destination || {}).type || '', item.default_destination || {});
   set_engine_roots(item);
+  cd2_batch_reset({name: item.name, engine_type: item.engine_type});
 
   $('#downloader_modal').modal('show');
 }
@@ -2224,21 +2790,43 @@ function profile_path_preview(engineName) {
   var engine = current_downloaders.find(function (item) { return String(item.name).trim().toLowerCase() === String(engineName).trim().toLowerCase(); }) || {};
   var source, error = dest._path_error;
   try {
-    source = !remote_destination_type(dest.type) && dest.type !== 'local' && dest.upload_path !== undefined ? dest.upload_path : ui_download_subpath(engine, profile);
+    if (engine.engine_type === 'pikpak') {
+      var root = engine.download_root || '', folder = ui_profile_folder(profile);
+      var sourceError = (root ? ui_relative_path_error(root) : '') || ui_relative_path_error(folder, true);
+      if (sourceError) throw new Error(sourceError);
+      source = root ? root + '/' + folder : folder;
+    } else {
+      source = !remote_destination_type(dest.type) && dest.type !== 'local' && dest.upload_path !== undefined ? dest.upload_path : ui_download_subpath(engine, profile);
+    }
     error = error || ui_relative_path_error(source);
   } catch (exc) { error = exc.message; }
   if (error) return '<div class="text-warning small mt-2">' + queue_escape_html(error) + '</div>';
   var sourceRoot = engine.save_path || (engine.cd2_virtual_path ? '/' + engine.cd2_virtual_path.replace(/^\/+|\/+$/g, '') : '[엔진 저장 루트]');
+  var sourcePath = sourceRoot.replace(/\/+$/, '') + '/' + source;
+  if (engine.engine_type === 'pikpak') {
+    sourcePath = (String(engine.remote_name || 'pikpak').trim() || 'pikpak') + ':' + source;
+  } else if (engine.engine_type === 'cd2') {
+    var virtualPath = (engine.cd2_virtual_path || '').trim().replace(/^\/+|\/+$/g, '');
+    sourcePath = (String(engine.remote_name || '').trim() || 'cd2') + ':' + (virtualPath ? virtualPath + '/' : '') + source;
+  }
   var diskRoot = $('#download_local_staging_path').length ? $('#download_local_staging_path').val() : '';
   diskRoot = diskRoot || configured_local_staging_root || '[로컬 스테이징 루트]';
   var rows = [
-    ['다운로드 원본', sourceRoot.replace(/\/+$/, '') + '/' + source],
+    ['다운로드 원본', sourcePath],
     ['로컬 스테이징', dest.type === 'remote_worker' ? '미사용 · 원격 워커' : diskRoot.replace(/\/+$/, '') + '/' + source + ' (사용 시)']
   ];
   if (remote_destination_type(dest.type)) {
     rows.push(['임시 업로드', dest.upload_path], ['최종 이동', dest.complete_path]);
+  } else if (dest.type === 'rclone_move') {
+    rows[1][1] = '미사용';
+    rows.push(['최종 이동', dest.complete_path || '미설정']);
   } else if (dest.type === 'local') {
-    rows.push(['최종 이동', '로컬 파일 이동' + (dest.complete_path ? ': ' + dest.complete_path : '')]);
+    if (engine.engine_type === 'cd2' && !String(dest.complete_path || dest.target_folder || '').trim()) {
+      rows[1][1] = '미사용 · 115 원본 보존';
+      rows.push(['완료', '115 클라우드 원본 위치에 보존']);
+    } else {
+      rows.push(['최종 이동', '로컬 파일 이동' + (dest.complete_path ? ': ' + dest.complete_path : '')]);
+    }
   } else {
     rows.push(['이송 경로', '커스텀 핸들러의 경로 설정을 사용합니다.']);
   }
@@ -3192,13 +3780,14 @@ $('#blacklist_next').click(function() { blacklistPage++; request_blacklist(); })
 $(document).on('click', '.blacklist_action_btn', function() {
   var button = $(this);
   if (button.data('action') === 'unblock' && !confirm('이 콘텐츠의 차단을 해제하시겠습니까?')) return;
+  var refreshList = $('#download_list_tbody').length ? capture_download_list_action_refresh() : null;
   $.ajax({
     url: '/' + package_name + '/ajax/' + sub + '/blacklist_action',
     type: 'POST', dataType: 'json', data: {key: button.data('key'), action: button.data('action')},
     success: function(data) {
       notify(data.msg || '처리 완료', data.ret === 'success' ? 'info' : 'warning');
       request_blacklist();
-      if ($('#download_list_tbody').length) window.globalRequestSearch(null, true);
+      if (refreshList && data.ret === 'success') refreshList();
     }
   });
 });

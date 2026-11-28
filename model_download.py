@@ -34,7 +34,7 @@ class ModelDownload(ModelBase):
     status = db.Column(db.String, index=True, default='pending')
 
     priority_chain = db.Column(db.JSON)
-    current_engine_index = db.Column(db.Integer, default=0)
+    current_engine_index = db.Column(db.Integer, default=None)
     current_engine_name = db.Column(db.String, nullable=True)
     engine_task_id = db.Column(db.String, nullable=True)
 
@@ -71,10 +71,11 @@ class ModelDownload(ModelBase):
         self.infohash = infohash
         self.status = 'pending'
         self.priority_chain = []
-        self.current_engine_index = 0
+        self.current_engine_index = None
 
     def as_dict(self):
         ret = {x.name: getattr(self, x.name) for x in self.__table__.columns}
+        ret['download_action'] = self.download_action()
         ret['remote_submission'] = self.remote_submission()
         ret['duplicate_of'] = (self.video_manifest or {}).get('duplicate_of')
         ret['created_time'] = self.created_time.strftime('%Y-%m-%d %H:%M:%S') if self.created_time else ''
@@ -97,6 +98,30 @@ class ModelDownload(ModelBase):
     @classmethod
     def failure_filter(cls):
         return or_(cls.status == 'failed', and_(cls.status == 'move_failed', cls.completed_time.is_(None)))
+
+    def download_action(self):
+        """기록된 다운로드·전송 단계로 수동 버튼의 역할을 결정한다."""
+        if self.status in ('completed', 'failed'):
+            return 'redownload'
+        if self.status == 'blocked':
+            return ''
+        if self.status == 'pending':
+            wait = (self.upload_state or {}).get('registration_wait') or {}
+            return 'initialize' if wait.get('uncertain') else ''
+        if self.status in ('cancelled', 'move_failed') and self.completed_time is not None:
+            return 'resume'
+        state = self.upload_state or {}
+        if (self.status in ('local_staging', 'relay_transferring', 'uploading') or
+                any(state.get(key) for key in ('worker', 'phase', 'cleanup_pending', 'relay_claim_id', 'staging_local_path', 'incoming'))):
+            return 'resume'
+        status = (state.get('hold') or {}).get('resume_status') if self.status == 'upload_held' else self.status
+        assigned = bool(self.current_engine_name or self.engine_task_id or
+                        (state.get('download_source') or {}).get('engine_name') or
+                        (state.get('registration_wait') or {}).get('engine'))
+        if assigned and status in ('downloading', 'downloaded', 'waiting_transporter', 'pending_local_staging',
+                                   'pending_upload', 'pending_relay', 'cancelled', 'move_failed'):
+            return 'initialize'
+        return ''
 
     def remote_submission(self):
         """원격 접수와 FF의 모니터링 상태를 구분할 공개 정보만 반환한다."""

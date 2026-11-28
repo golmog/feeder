@@ -79,6 +79,8 @@ class Database:
                     connection.execute("ALTER TABLE jobs ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'remote'")
                 if 'source_files' not in columns:
                     connection.execute("ALTER TABLE jobs ADD COLUMN source_files TEXT NOT NULL DEFAULT '[]'")
+                if 'rclone_fallback_status' not in columns:
+                    connection.execute('ALTER TABLE jobs ADD COLUMN rclone_fallback_status TEXT')
                 connection.execute('''CREATE TABLE IF NOT EXISTS job_logs (
                     id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(job_id),
                     timestamp TEXT NOT NULL, message TEXT NOT NULL

@@ -1130,6 +1130,24 @@ class FeederUtil:
                 if str(config.get('name') or '').strip() and
                 str(config.get('enabled', True)).strip().lower() in ('false', 'off', '0', '')}
 
+    @staticmethod
+    def pikpak_override_name(item):
+        name = ((getattr(item, 'upload_state', None) or {}).get('routing') or {}).get('pikpak_vip_override')
+        return name.strip().lower() if isinstance(name, str) else ''
+
+    @staticmethod
+    def can_override_pikpak(config):
+        return config.get('engine_type') == 'pikpak' and not config.get('auto_disabled')
+
+    @classmethod
+    def engine_enabled_for_download(cls, config, override_name=''):
+        if not config:
+            return False
+        if not cls.disabled_engine_names([config]):
+            return True
+        return (bool(override_name) and override_name == str(config.get('name') or '').strip().lower()
+                and cls.can_override_pikpak(config))
+
     @classmethod
     def item_engine_disabled(cls, item, disabled_names=None):
         """현재 소스 엔진을 우선하며 엔진 미지정·미등록 항목의 기존 정책은 유지한다."""
@@ -1140,7 +1158,10 @@ class FeederUtil:
                 str((state.get('download_source') or {}).get('engine_name') or '').strip() or
                 str(state.get('engine_name') or '').strip())
         disabled = cls.disabled_engine_names() if disabled_names is None else disabled_names
-        return name.lower() in disabled if name else False
+        if name.lower() not in disabled:
+            return False
+        override = cls.pikpak_override_name(item)
+        return not (override == name.lower() and cls.can_override_pikpak(cls.get_downloader_by_name(name) or {}))
 
     @classmethod
     def get_downloaders(cls) -> list[dict]:
@@ -1195,6 +1216,8 @@ class FeederUtil:
 
             for idx, d in enumerate(items):
                 if str(d.get('name', '')).strip().lower() == target_name.lower():
+                    if item['engine_type'] == d.get('engine_type') == 'cd2' and 'cd2_mount_path' in d:
+                        item.setdefault('cd2_mount_path', d['cd2_mount_path'])
                     item.pop('auto_disabled', None)
                     if d.get('auto_disabled') and reenable is False:
                         item['enabled'] = False
@@ -1292,6 +1315,13 @@ class FeederUtil:
         index = (item.current_engine_index or 0) if item is not None else 0
         engine_name = engine_name or (item.current_engine_name if item is not None else '') or (chain[index] if 0 <= index < len(chain) else '')
         engine = cls.get_downloader_by_name(engine_name) or {}
+        if engine.get('engine_type') == 'pikpak':
+            root = engine.get('download_root') or ''
+            folder = cls.get_profile_folder(profile)
+            error = (cls.relative_path_error(root) if root else '') or cls.relative_path_error(folder, single=True)
+            if error:
+                raise ValueError(error)
+            return root + '/' + folder if root else folder
         destination = cls.get_profile_destination(profile, engine_name, item)
         state = (item.upload_state or {}) if item is not None else {}
         explicit = state.get('destination_snapshot') or (state.get('routing') or {}).get('destination')
@@ -1332,7 +1362,9 @@ class FeederUtil:
         if (absolute == root or os.path.commonpath([root, absolute]) != root or
                 actual == real_root or os.path.commonpath([real_root, actual]) != real_root):
             raise ValueError('로컬 스테이징 경로가 저장 루트 밖에 있습니다.')
-        if item.local_path and os.path.exists(item.local_path) and os.path.commonpath([actual, os.path.realpath(item.local_path)]) == actual:
+        cd2_remote = ((item.upload_state or {}).get('download_source') or {}).get('cd2_path') and not os.path.isabs(item.local_path or '')
+        if (item.local_path and not cd2_remote and os.path.exists(item.local_path) and
+                os.path.commonpath([actual, os.path.realpath(item.local_path)]) == actual):
             raise ValueError('로컬 스테이징 경로가 다운로드 원본을 포함합니다.')
         cursor = absolute
         while cursor != root:
@@ -1349,6 +1381,8 @@ class FeederUtil:
         if result.get('type') == 'local':
             explicit = result.get('complete_path')
             if explicit is not None and (not isinstance(explicit, str) or explicit.strip()):
+                return result
+            if engine.get('engine_type') == 'cd2':
                 return result
             complete = engine.get('complete_root', cls.get_upload_roots()['complete_root'])
             folder = cls.get_profile_folder(profile)
@@ -1381,7 +1415,12 @@ class FeederUtil:
         source = (item.upload_state or {}).get('download_source') or {}
         if (source and source.get('engine_name') == item.current_engine_name and
                 str(source.get('task_id')) == str(item.engine_task_id)):
-            return source.get('upload_path', '')
+            if 'upload_path' in source:
+                return source['upload_path']
+        if (FeederUtil.get_downloader_by_name(item.current_engine_name) or {}).get('engine_type') == 'pikpak':
+            return None
+        if source and source.get('engine_name') == item.current_engine_name and str(source.get('task_id')) == str(item.engine_task_id):
+            return ''
         return item.gdrive_upload_path if item.gdrive_upload_path is not None else fallback
 
     @classmethod
@@ -1482,6 +1521,12 @@ class FeederUtil:
         required += [f['name'] for f in schema.get('config_schema', []) if f.get('required')]
         if any(destination.get(key) is None or (isinstance(destination.get(key), str) and not destination[key].strip()) for key in required):
             return '목적지 필수 경로 또는 필수 설정이 누락되었습니다.'
+        if destination['type'] == 'rclone_move':
+            from .worker.rclone_logging import remote_path
+            try:
+                remote_path(destination.get('complete_path'))
+            except ValueError as exc:
+                return str(exc)
         return ''
 
     @classmethod
@@ -1535,6 +1580,26 @@ class FeederUtil:
         state = item.upload_state or {}
         kept = {key: state[key] for key in ('routing', 'deferred_remote_cleanup') if state.get(key)}
         item.upload_state = kept or None
+
+    @classmethod
+    def reset_download_attempt(cls, item, engine_index=0, destination=None):
+        """소유권 해제가 확인된 시도만 새 등록 상태로 초기화한다. 커밋은 호출자가 수행한다."""
+        cls.clear_transfer_state(item)
+        item.current_engine_index = None
+        for field in ('current_engine_name', 'engine_task_id', 'engine_added_time', 'local_path',
+                      'gdrive_account', 'completed_time', 'last_status_time', 'remote_missing_since',
+                      'last_move_attempt_time', 'error_message', 'transfer_error_type',
+                      'source_unavailable_since', 'upload_retry_after'):
+            setattr(item, field, None)
+        item.file_name = item.source_file_name or item.title
+        item.file_size = 0
+        item.video_manifest = None
+        item.status = 'pending'
+        if destination is not None:
+            item.destination_type = destination.get('type') or ''
+            item.gdrive_upload_path = destination.get('upload_path', '')
+            item.gdrive_complete_path = destination.get('complete_path', '')
+            item.gdrive_remote_id = destination.get('shared_drive_id') or ''
 
     @classmethod
     def save_download_profile(cls, item: dict) -> str:

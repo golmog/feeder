@@ -301,6 +301,7 @@ class TaskCrawl:
         bbs_list = []
         received_pages = 0
         failed_pages = 0
+        api_mode = False
         CrawlUtil._fs_scope.crawl_result = {'status': 'failed', 'received_pages': 0, 'failed_pages': 0}
         site_name = site_info.get('NAME', '')
         subcat_param = getattr(target_cfg, 'subcat_id', None) if target_cfg else None
@@ -360,6 +361,11 @@ class TaskCrawl:
 
         try:
             hook = CrawlUtil.get_hook(site_name)
+            if hook and callable(getattr(hook, 'on_fetch_items', None)):
+                from .util_crawl_api import fetch_api_items
+                api_mode = True
+                return fetch_api_items(hook, site_info, board_id, full_board_key, target_pages,
+                                       max_id, is_test, max_count, target_cfg, TaskCrawl.save_single_item)
             if hook:
                 logger.info(f"[{site_name}] 커스텀 사이트 훅 감지: {hook.__name__}")
                 if hasattr(hook, 'on_init_session'):
@@ -525,12 +531,13 @@ class TaskCrawl:
                 if stop_crawl:
                     break
         finally:
-            CrawlUtil._fs_scope.crawl_result = {
-                'status': 'partial' if failed_pages and received_pages else 'failed' if not received_pages else 'success',
-                'received_pages': received_pages, 'failed_pages': failed_pages}
-            if failed_pages:
-                logger.warning('[TaskCrawl] [%s] 수집 결과: %s · 정상 목록 %s페이지, 실패 요청 %s건, 보존 항목 %s개',
-                               log_tag, CrawlUtil._fs_scope.crawl_result['status'], received_pages, failed_pages, len(bbs_list))
+            if not api_mode:
+                CrawlUtil._fs_scope.crawl_result = {
+                    'status': 'partial' if failed_pages and received_pages else 'failed' if not received_pages else 'success',
+                    'received_pages': received_pages, 'failed_pages': failed_pages}
+                if failed_pages:
+                    logger.warning('[TaskCrawl] [%s] 수집 결과: %s · 정상 목록 %s페이지, 실패 요청 %s건, 보존 항목 %s개',
+                                   log_tag, CrawlUtil._fs_scope.crawl_result['status'], received_pages, failed_pages, len(bbs_list))
             CrawlUtil.close_sessions()
 
         return bbs_list if received_pages else None
@@ -641,18 +648,19 @@ class TaskCrawl:
         return downloads
 
     @staticmethod
-    def save_single_item(site_name: str, board_name: str, item: dict):
+    def save_single_item(site_name: str, board_name: str, item: dict, *, force_char_id=False):
         try:
             post_id = item.get('id', '')
             if not post_id:
                 return None
 
-            existing = ModelCrawlItem.get(site=site_name, board=board_name, post_id=int(post_id)) if str(post_id).isdigit() else ModelCrawlItem.get(site=site_name, board=board_name, post_char_id=str(post_id))
+            numeric = not force_char_id and str(post_id).isdigit()
+            existing = ModelCrawlItem.get(site=site_name, board=board_name, post_id=int(post_id)) if numeric else ModelCrawlItem.get(site=site_name, board=board_name, post_char_id=str(post_id))
             if existing:
                 return existing
 
             bbs = ModelCrawlItem(site_name, board_name)
-            if str(post_id).isdigit():
+            if numeric:
                 bbs.post_id = int(post_id)
             else:
                 bbs.post_char_id = str(post_id)

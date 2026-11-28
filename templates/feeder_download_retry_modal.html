@@ -1,0 +1,72 @@
+<!-- 모달: 다운로드 재시도 설정 모달 -->
+<div class="modal fade" id="download_retry_modal" tabindex="-1" role="dialog" aria-hidden="true">
+  <div class="modal-dialog modal-md">
+    <div class="modal-content">
+      <div class="modal-header d-flex align-items-center justify-content-between">
+        <h5 class="modal-title font-weight-bold">
+          <i class="fa fa-repeat mr-1 text-warning"></i><span id="modal_retry_title">다운로드 초기화</span>
+        </h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group mb-2">
+          <label class="small text-muted font-weight-bold mb-1">대상 콘텐츠</label>
+          <div id="modal_retry_item_title" class="p-2 border rounded font-weight-bold small text-light" style="background: rgba(255, 255, 255, 0.05); word-break: break-all;"></div>
+        </div>
+
+        <div class="form-group mb-3">
+          <label class="small font-weight-bold mb-1">적용할 다운로드 프로필</label>
+          <select id="modal_retry_profile_select" class="form-control form-control-sm"></select>
+          <small id="modal_retry_initialize_help" class="form-text text-muted">기존 소유 엔진의 해당 작업·다운로드 결과 파일 삭제를 시도한 뒤 초기화합니다. 삭제 실패는 안내하며 다음 등록을 막지 않습니다. 작업 중단 상태는 유지됩니다.</small>
+          <small id="modal_retry_redownload_help" class="form-text text-muted" style="display: none;">
+            <span id="modal_retry_redownload_intro"></span><br>
+            기본 선택은 기존 다운로드 엔진의 원격 작업 삭제 시도입니다. 최종 보관 파일은 유지됩니다.<br>
+            엔진 순서를 편집해도 이 항목의 목적지는 유지됩니다. 작업 중단 상태는 유지됩니다.
+          </small>
+          <small id="modal_retry_profile_status" class="form-text text-muted" role="status"></small>
+        </div>
+
+        <div id="modal_retry_redownload_options" style="display: none;">
+          <div class="form-group mb-3">
+            <label for="modal_retry_engine" class="small font-weight-bold mb-1">이 항목의 다운로드 엔진</label>
+            <div class="input-group input-group-sm mb-2">
+              <select id="modal_retry_engine" class="form-control"></select>
+              <div class="input-group-append"><button type="button" class="btn btn-outline-secondary" id="modal_retry_add_engine">추가</button></div>
+            </div>
+            <table class="table table-sm mb-0 text-center">
+              <thead><tr><th>우선순위</th><th>엔진</th><th>순서 조정 / 제외</th></tr></thead>
+              <tbody id="modal_retry_engine_rows"></tbody>
+            </table>
+          </div>
+          <div id="modal_retry_pikpak_option" class="form-check mb-3" style="display: none;">
+            <input id="modal_retry_pikpak_vip_override" class="form-check-input" type="checkbox" aria-describedby="modal_retry_pikpak_help" disabled>
+            <label for="modal_retry_pikpak_vip_override" class="form-check-label small font-weight-bold">비활성 PikPak 사용 · 최우선 처리</label>
+            <small id="modal_retry_pikpak_help" class="form-text text-muted">프로필과 목적지는 유지합니다. 이 항목만 PikPak 비활성 설정을 무시하며, PikPak을 우선 사용하려면 1순위에 두세요. VIP·캐시·큐 한도는 계속 적용됩니다.</small>
+          </div>
+          <fieldset class="form-group mb-3">
+            <legend class="small font-weight-bold mb-1">기존 원격 작업</legend>
+            <div class="form-check">
+              <input id="modal_retry_keep_remote" name="modal_retry_remote_action" class="form-check-input" type="radio">
+              <label for="modal_retry_keep_remote" class="form-check-label small">원격 작업 유지</label>
+            </div>
+            <div class="form-check">
+              <input id="modal_retry_delete_remote" name="modal_retry_remote_action" class="form-check-input" type="radio" checked>
+              <label for="modal_retry_delete_remote" class="form-check-label small">원격 작업 삭제 후 다시 받기 (기본)</label>
+            </div>
+          </fieldset>
+        </div>
+
+        <div class="card border-0 p-2 small mb-1" style="background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.1);">
+          <div class="mb-1 text-light"><strong>우선순위 체인:</strong> <span id="modal_retry_chain_preview" class="text-warning font-weight-bold ml-1">-</span></div>
+          <div class="text-light"><strong>목적지 유형:</strong> <span id="modal_retry_dest_preview" class="text-info font-weight-bold ml-1">-</span></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btn_confirm_retry_execute" class="btn btn-sm btn-warning text-dark font-weight-bold">
+          <i class="fa fa-repeat mr-1"></i><span id="modal_retry_execute_label">초기화</span>
+        </button>
+        <button type="button" class="btn btn-sm btn-secondary" data-dismiss="modal">취소</button>
+      </div>
+    </div>
+  </div>
+</div>

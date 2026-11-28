@@ -1,4 +1,4 @@
-"""비밀 정보를 노출하지 않는 원격 워커 REST/SSE 클라이언트."""
+"""원격 워커 REST/SSE 클라이언트."""
 
 import ipaddress
 import json
@@ -10,10 +10,17 @@ import hashlib
 from pathlib import Path
 import time
 import zlib
+import logging
 from urllib.parse import urlsplit
 
 import requests
 from urllib3.exceptions import HTTPError as TransportError
+if __package__:
+    from .setup import logger
+
+else:
+
+    logger = logging.getLogger('feeder')
 
 
 def bundled_worker_version():
@@ -95,8 +102,12 @@ class WorkerClient:
             if status == 404 and method == 'POST' and path.endswith('/cancel'):
                 if response.headers.get('X-Worker-Cancel-Tombstone') == '1':
                     return {'status': 'cancelled', 'cancel_requested': True}
-                raise WorkerError('등록 전 취소 보호를 지원하는 워커 버전이 필요합니다.', status)
+                logger.warning('[WorkerHTTP] %s %s · HTTP %s\n%s', method, self.endpoint + path,
+                    status, str(body.decode('utf-8', errors='replace')))
+                raise WorkerError('등록 전 취소 보호를 지원하는 워커 버전이 필요합니다.\n' + body.decode('utf-8', errors='replace'), status)
             if status not in (200, 202):
+                logger.warning('[WorkerHTTP] %s %s · HTTP %s\n%s', method, self.endpoint + path,
+                    status, str(body.decode('utf-8', errors='replace')))
                 try:
                     error = json.loads(body).get('error') or {}
                     raw_code = error.get('code')
@@ -109,18 +120,23 @@ class WorkerClient:
                            'auth': '워커 인증이 거부됐습니다. 연결 설정을 확인해주세요.',
                            'configuration': '워커 요청 설정이 거부됐습니다. 연결 및 작업 설정을 확인해주세요.'}.get(code,
                            f'워커 요청을 확인하지 못했습니다 (HTTP {status}).')
-                raise WorkerError(message, status, code)
+                raise WorkerError(message + '\n' + body.decode('utf-8', errors='replace'), status, code)
             try:
                 result = json.loads(body)
                 if not isinstance(result, dict): raise ValueError
-            except (ValueError, UnicodeError):
-                raise WorkerError('워커 응답 형식을 확인하지 못했습니다.', code='invalid_response') from None
+            except (ValueError, UnicodeError) as exc:
+                logger.warning('[WorkerHTTP] %s %s · HTTP %s · %s: %s\n%s', method, self.endpoint + path,
+                    status, type(exc).__name__, str(exc),
+                    str(body.decode('utf-8', errors='replace')))
+                raise WorkerError(f'{type(exc).__name__}: {exc}\n' + body.decode('utf-8', errors='replace'), code='invalid_response') from None
             if status == 202 and (result.get('status') == 'updating' or
                     isinstance(result.get('error'), dict) and result['error'].get('code') == 'updating'):
-                raise WorkerError('워커 업데이트 중입니다. 기존 작업 ID를 유지하고 재확인합니다.', 202, 'updating')
+                raise WorkerError('워커 업데이트 중입니다.\n' + body.decode('utf-8', errors='replace'), 202, 'updating')
             return result
-        except (requests.RequestException, TransportError, OSError):
-            raise WorkerError('워커와 통신하지 못했습니다. 기존 작업 ID를 유지하고 재확인합니다.') from None
+        except (requests.RequestException, TransportError, OSError) as exc:
+            logger.warning('[WorkerHTTP] %s %s · %s: %s', method, self.endpoint + path,
+                type(exc).__name__, str(exc))
+            raise WorkerError(f'{type(exc).__name__}: {exc}') from None
         finally:
             if not stream or 'response' not in locals() or response.status_code != 200:
                 if 'response' in locals(): response.close()
@@ -174,6 +190,16 @@ class WorkerClient:
 
     def job(self, job_id): return self._request('GET', '/jobs/' + self._job_id(job_id))
     def submit(self, payload): return self._request('POST', '/jobs', payload)
+    def source(self, job_id, session_id, source_files=None, error_message=None,
+               allow_rclone_fallback=False, fallback_source=None):
+        payload = {'session_id': session_id}
+        if source_files is None and error_message is None:
+            payload['fallback_source'] = fallback_source
+        else:
+            payload.update({'source_files': source_files} if error_message is None else {'error_message': error_message})
+            if allow_rclone_fallback:
+                payload['allow_rclone_fallback'] = True
+        return self._request('POST', '/jobs/' + self._job_id(job_id) + '/source', payload)
     def jobs(self, limit=100, offset=0, status=None):
         params = {'limit': limit, 'offset': offset}
         if status is not None: params['status'] = status
@@ -206,8 +232,8 @@ class WorkerClient:
                 elif not line.startswith(b':'):
                     key, sep, value = line.decode('utf-8').strip().partition(':')
                     if sep and key in ('id', 'event', 'data'): event[key] = value.lstrip()
-        except (requests.RequestException, TransportError, OSError, UnicodeError):
-            raise WorkerError('워커 이벤트 연결이 종료됐습니다.') from None
+        except (requests.RequestException, TransportError, OSError, UnicodeError) as exc:
+            raise WorkerError(f'{type(exc).__name__}: {exc}') from None
         finally:
             response.close(); session.close()
 

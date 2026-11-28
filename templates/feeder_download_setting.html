@@ -34,7 +34,8 @@
     <!-- 탭 1: 기본 설정 -->
     {{ macros.m_tab_content_start('basic', true) }}
       {{ macros.setting_input_int('download_feed_sync_hours', '다운로드 대상 피드 기간 (시간)', value=arg['download_feed_sync_hours'], min='1', placeholder='72', desc=['최근 N시간 이내에 수집된 피드 게시물만 다운로드 대상으로 큐에 추가합니다 (기본값: 72시간)']) }}
-      {{ macros.setting_input_int('download_duplicate_min_video_size_mb', '중복 비교 최소 영상 크기 (MiB)', value=arg['download_duplicate_min_video_size_mb'], min='0', placeholder='100', desc=['AllDebrid Ready 이후 원래 폴더명(대소문자 무시)과 이 크기 이상인 영상들의 개수·바이트 크기 목록이 완료 이력과 같으면 전송을 생략합니다. 1MiB=1,048,576바이트, 기본 100MiB, 0은 양수 크기의 모든 영상입니다.', '파일 해시 검증이 없는 휴리스틱입니다. 내부 영상 이름과 작은 영상·부속파일은 비교하지 않으며 새 목적지에 두 번째 파일이 생성되지 않을 수 있습니다. 기존 파일·마그넷은 자동 삭제하지 않습니다.']) }}
+      {{ macros.setting_input_int('download_duplicate_min_video_size_mb', '중복 비교 최소 영상 크기 (MiB)', value=arg['download_duplicate_min_video_size_mb'], min='0', placeholder='100', desc=['AllDebrid Ready 이후 원래 폴더명(대소문자 무시)과 이 크기 이상인 영상들의 개수·바이트 크기 목록이 완료 이력과 같으면 전송을 생략합니다. 1MiB=1,048,576바이트, 기본 100MiB, 0은 양수 크기의 모든 영상입니다.', '파일 해시 검증이 없는 휴리스틱입니다. 내부 영상 이름과 작은 영상·부속파일은 비교하지 않으며 새 목적지에 두 번째 파일이 생성되지 않을 수 있습니다.']) }}
+      {{ macros.setting_checkbox('download_duplicate_delete_remote', '중복 처리 시 원격 파일 삭제', value=arg.get('download_duplicate_delete_remote', 'True'), desc=['On (기본): 중복 전송을 생략한 뒤 해당 AllDebrid 마그넷과 연결된 원격 소스를 정리합니다.', 'Off: 중복 전송만 생략하고 AllDebrid 원격 원본은 유지합니다. 두 경우 모두 Feeder에 중복 완료 이력을 남깁니다.']) }}
       {{ macros.setting_input_int('download_max_staging_items', 'Google Drive 업로드 최대 큐', value=arg['download_max_staging_items'], min='0', placeholder='10', desc=['스테이징 중·업로드 대기·업로드 진행 작업을 합산한 최대 큐 (기본값: 10, 0은 무제한)', '직접 업로드도 포함하며, 실패 후 로컬 버퍼에 남은 작업도 슬롯을 차지합니다.']) }}
       {{ macros.setting_input_int('download_upload_workers', 'Google Drive 업로드 동시 전송 수', value=arg['download_upload_workers'], min='1', max='10', placeholder='2', desc=['Google Drive 업로드와 로컬 스테이징에 공통으로 적용할 동시 전송 수 (기본값: 2)']) }}
       {{ macros.setting_input_text('download_upload_root', '임시 업로드 루트', value=arg['download_upload_root'], placeholder='incoming', desc=['목적지 Rclone 리모트 내부의 상대 경로입니다. 엔진별 루트와 프로필 폴더로 실제 경로를 구성합니다. 로컬 스테이징 경로와 별개입니다.']) }}
@@ -112,6 +113,7 @@
 
     <!-- 탭 2: 다운로더 엔진 관리 -->
     {{ macros.m_tab_content_start('downloaders', false) }}
+      <p class="small text-muted mb-2">엔진은 원본 다운로드를 관리합니다. <strong>115 클라우드</strong>의 다운로드와 파일 조회는 <strong>CloudDrive2(CD2) API</strong>를 통해 연결합니다. CD2는 저장소 자체가 아니며, 115open 직접 URL 전송에서는 파일 본문이 CD2 마운트를 경유하지 않습니다. AllDebrid는 외부 커스텀 엔진입니다.</p>
       <div class="mb-2 d-flex justify-content-between align-items-center">
         <div>
           <button type="button" id="downloader_add_btn" class="btn btn-sm btn-primary">다운로더 추가</button>
@@ -240,6 +242,7 @@
             <label class="col-sm-3 col-form-label text-right font-weight-bold">엔진 타입</label>
             <div class="col-sm-9">
               <select id="dl_engine_type" class="form-control form-control-sm"></select>
+              <small class="form-text text-muted">CD2 주소·토큰은 API 연결에 사용됩니다. HTTP 직접 전송을 끄거나 로컬 스테이징을 사용하면 Rclone WebDAV 리모트에서 원본을 받습니다.</small>
             </div>
           </div>
           {{ macros.setting_checkbox('dl_enabled', '활성화', value='On') }}
@@ -263,9 +266,34 @@
           </div>
           <div id="engine_dynamic_dest_fields" class="mt-2"></div>
         </form>
+        <details id="cd2_completed_batch_status" class="small mt-3 text-break border rounded p-2" style="display:none">
+          <summary class="font-weight-bold">완료 항목 일괄 처리 결과</summary>
+          <div class="mt-2" role="status">
+            <div id="cd2_batch_heading" class="font-weight-bold"></div>
+            <div id="cd2_batch_job" class="text-muted mb-2"></div>
+            {% for stage in ['scan', 'apply', 'cleanup'] %}
+            <div class="mb-2">
+              <div id="cd2_batch_{{ stage }}_label"></div>
+              <div class="progress" style="height:8px">
+                <div id="cd2_batch_{{ stage }}_bar" class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="width:0%"></div>
+              </div>
+            </div>
+            {% endfor %}
+            <div id="cd2_batch_summary" class="row mx-0 mt-2"></div>
+            <div id="cd2_batch_reason" class="mt-2"></div>
+            <div id="cd2_batch_times" class="text-muted mt-1" style="white-space:pre-line"></div>
+            <div id="cd2_batch_connection" class="text-warning"></div>
+            <details id="cd2_batch_details" class="mt-2">
+              <summary>보류 사유 및 최근 오류</summary>
+              <div id="cd2_batch_holds" style="white-space:pre-wrap"></div>
+              <div id="cd2_batch_errors" class="text-danger" style="white-space:pre-wrap"></div>
+            </details>
+          </div>
+        </details>
       </div>
       <div class="modal-footer">
-        <button id="downloader_test_btn" type="button" class="btn btn-outline-info mr-auto"><i class="fa fa-plug mr-1"></i>연결 테스트</button>
+        <button id="cd2_completed_batch_btn" type="button" class="btn btn-outline-warning mr-auto" style="display:none">완료 항목 일괄 처리</button>
+        <button id="downloader_test_btn" type="button" class="btn btn-outline-info"><i class="fa fa-plug mr-1"></i>연결 테스트</button>
         <button id="downloader_save_btn" type="button" class="btn btn-primary">저장</button>
         <button type="button" class="btn btn-secondary" data-dismiss="modal">닫기</button>
       </div>

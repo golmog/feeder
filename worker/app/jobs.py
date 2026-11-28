@@ -5,8 +5,8 @@ from datetime import datetime, timezone
 import math
 import re
 import json
-from urllib.parse import unquote, urlsplit
-from rclone_logging import classify_error, classify_auth_error, validate_extra_args
+from rclone_logging import (HTTP_FALLBACK_MESSAGES, classify_error, classify_auth_error,
+                            remote_path, validate_extra_args, validate_files)
 
 
 STATUSES = ('queued', 'running', 'completed', 'failed', 'cancelled')
@@ -38,19 +38,12 @@ def validate_payload(payload, settings) -> dict:
         if not isinstance(value, str) or not 1 <= len(value) <= 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value):
             raise ValueError(f'{field}의 경로가 유효하지 않습니다.')
         if field == 'source' and source_kind == 'url_files':
-            if not value.startswith('cd2:/'):
-                raise ValueError('URL 파일 소스에는 URL이 없는 CD2 논리 경로가 필요합니다.')
+            if not (value.startswith('cd2:/') or re.fullmatch(r'direct-url:[A-Za-z0-9_.%/-]+', value)):
+                raise ValueError('URL 파일 소스에는 URL이 없는 엔진 논리 식별자가 필요합니다.')
             continue
-        match = re.fullmatch(r'([A-Za-z0-9_-]+):(.+)', value)
-        if not match or match[1] not in allowed:
+        name, decoded = remote_path(value)
+        if name not in allowed:
             raise ValueError(f'{field}에는 워커 Rclone 설정에 정의된 지원 타입의 리모트 경로를 지정해주세요.')
-        decoded = match[2]
-        for _ in range(3):
-            decoded = unquote(decoded)
-        parts = decoded.replace('\\', '/').split('/')
-        if (decoded.startswith(('/', '\\')) or any(p in ('.', '..') for p in parts)
-                or not decoded.strip('/') or any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in decoded)):
-            raise ValueError(f'{field}에 절대/상위 탐색 경로를 사용할 수 없습니다.')
         if field == 'destination' and re.fullmatch(r'\{[^}]+\}/?', decoded):
             raise ValueError('목적지에는 드라이브 루트 아래의 작업 폴더를 지정해주세요.')
     version = payload.get('config_version', 1)
@@ -58,40 +51,8 @@ def validate_payload(payload, settings) -> dict:
         raise ValueError('config_version은 양의 정수여야 합니다.')
     result = {**{key: payload[key] for key in ('job_id', 'source', 'destination')}, 'config_version': version}
     result['source_kind'] = source_kind
-    if source_kind == 'url_files':
-        files = payload.get('source_files')
-        if not isinstance(files, list) or not files:
-            raise ValueError('전송할 파일 목록이 필요합니다.')
-        paths = set()
-        result['source_files'] = []
-        for entry in files:
-            if not isinstance(entry, dict):
-                raise ValueError('파일 정보가 유효하지 않습니다.')
-            relative, url, size, headers = (entry.get(k) for k in ('relative_path', 'url', 'size', 'headers'))
-            if (not isinstance(relative, str) or not relative or relative.startswith(('/', '\\')) or
-                    '\\' in relative or any(p in ('', '.', '..') for p in relative.split('/')) or
-                    any(ord(c) < 32 or ord(c) == 127 for c in relative) or relative in paths):
-                raise ValueError('파일 상대 경로가 유효하지 않거나 중복되었습니다.')
-            paths.add(relative)
-            if not isinstance(url, str) or any(ord(c) < 32 or ord(c) == 127 for c in url):
-                raise ValueError('HTTPS 다운로드 URL이 필요합니다.')
-            try:
-                parsed = urlsplit(url)
-                valid_url = parsed.scheme == 'https' and bool(parsed.hostname) and not parsed.username and not parsed.password
-            except ValueError:
-                valid_url = False
-            if not valid_url:
-                raise ValueError('HTTPS 다운로드 URL이 필요합니다.')
-            if type(size) is not int or not 0 <= size <= 2**63 - 1:
-                raise ValueError('확인된 파일 바이트 크기가 필요합니다.')
-            if (not isinstance(headers, dict) or any(not isinstance(k, str) or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", k) or
-                    not isinstance(v, str) or any(ord(c) < 32 or ord(c) == 127 for c in v) for k, v in headers.items())):
-                raise ValueError('다운로드 헤더 형식이 유효하지 않습니다.')
-            result['source_files'].append(dict(relative_path=relative, url=url, size=size, headers=dict(headers)))
-        if sum(entry['size'] for entry in files) > 2**63 - 1:
-            raise ValueError('전체 파일 크기가 너무 큽니다.')
-    elif payload.get('source_files'):
-        raise ValueError('일반 리모트 소스에는 URL 파일 목록을 지정할 수 없습니다.')
+    if payload.get('source_files'):
+        raise ValueError('URL은 대기열 등록이 아니라 작업 시작 후 source API로 전달해주세요.')
     result['session_id'] = session_id
     if 'rclone_extra_args' not in payload:
         raise ValueError('rclone_extra_args 배열이 필요합니다. 추가 옵션이 없으면 빈 배열을 지정해주세요.')
@@ -122,7 +83,8 @@ def as_dict(row) -> dict:
     job = {field: row[field] for field in ('job_id', 'status', 'source', 'destination', 'created_at',
         'started_at', 'finished_at', 'bytes_transferred', 'total_bytes', 'speed', 'eta', 'error_message',
         'rclone_exit_code', 'config_version', 'cancel_requested', 'exclude_patterns', 'drive_impersonate',
-        'rclone_transfers', 'rclone_extra_args', 'chargeable_bytes', 'error_type', 'session_id', 'source_kind')}
+        'rclone_transfers', 'rclone_extra_args', 'chargeable_bytes', 'error_type', 'session_id',
+        'source_kind', 'rclone_fallback_status')}
     if job.get('rclone_extra_args') is None:
         job.pop('rclone_extra_args', None)
     else:
@@ -130,6 +92,13 @@ def as_dict(row) -> dict:
     if job.get('rclone_transfers') is None:
         job.pop('rclone_transfers', None)
     job['cancel_requested'] = bool(job['cancel_requested'])
+    source = json.loads(row['source_files'])
+    job['source_required'] = bool(job['status'] == 'running' and not job['cancel_requested'] and
+        job['source_kind'] == 'url_files' and isinstance(source, dict) and source.get('required'))
+    if job['source_required']:
+        job['source_relative_paths'] = source.get('relative_paths')
+        if source.get('rclone_fallback'):
+            job['source_rclone_fallback'] = True
     job['exclude_patterns'] = json.loads(job['exclude_patterns'])
     total = job['total_bytes']
     job['progress'] = {
@@ -139,7 +108,8 @@ def as_dict(row) -> dict:
     }
     auth = classify_auth_error(job.get('error_message'), job['source'], job['destination']) if job['status'] == 'failed' else None
     # 서명 URL 만료는 CD2 엔진의 계정 인증 실패가 아니다. 다음 제출에서 URL을 재발급한다.
-    if auth and job['source_kind'] == 'url_files' and auth['origin'] == 'source':
+    if (auth and job['source_kind'] == 'url_files' and job['rclone_fallback_status'] != 'failed' and
+            auth['origin'] == 'source'):
         auth = None
     job['error_origin'] = auth['origin'] if auth else None
     job['error_code'] = auth['code'] if auth else None
@@ -161,7 +131,7 @@ class JobStore:
             job = as_dict(row)
             payload = {key: job[key] for key in ('job_id', 'status', 'progress', 'cancel_requested',
                 'created_at', 'started_at', 'finished_at', 'error_message', 'rclone_exit_code', 'config_version',
-                'chargeable_bytes', 'error_type')}
+                'chargeable_bytes', 'error_type', 'rclone_fallback_status')}
             payload.update(error_origin=job['error_origin'], error_code=job['error_code'])
             self.events.append(connection, event_type, payload)
 
@@ -190,7 +160,7 @@ class JobStore:
                     raise ConflictError('새 작업 ID는 현재 Feeder 세션 ID와 하이픈으로 시작해야 합니다.')
                 row = connection.execute('SELECT * FROM jobs WHERE job_id=?', (data['job_id'],)).fetchone()
                 if row:
-                    if row['source_kind'] != data.get('source_kind', 'remote') or json.loads(row['source_files']) != data.get('source_files', []):
+                    if row['source_kind'] != data.get('source_kind', 'remote'):
                         raise ConflictError('동일 job_id의 소스 종류 또는 파일 목록이 다릅니다.')
                     if any(row[key] != data[key] for key in ('source', 'destination', 'config_version')):
                         raise ConflictError('동일 job_id에 다른 작업 내용이 등록되어 있습니다.')
@@ -323,7 +293,7 @@ class JobStore:
             connection.execute('BEGIN IMMEDIATE')
             rows = connection.execute("SELECT job_id,cancel_requested FROM jobs WHERE status='running'").fetchall()
             for row in rows:
-                connection.execute("UPDATE jobs SET status=?,finished_at=?,speed=0,eta=NULL,error_message=?,error_type='UNKNOWN_ERROR' WHERE job_id=?",
+                connection.execute("UPDATE jobs SET status=?,finished_at=?,speed=0,eta=NULL,error_message=?,error_type='UNKNOWN_ERROR',source_files='[]' WHERE job_id=?",
                     ('cancelled' if row['cancel_requested'] else 'failed', now(), '워커가 재시작되어 이전 전송이 중단됐습니다.', row['job_id']))
                 self.log(connection, row['job_id'], '재시작 중단 복구')
                 self.event(connection, row['job_id'], 'job.cancelled' if row['cancel_requested'] else 'job.failed')
@@ -335,15 +305,93 @@ class JobStore:
             row = connection.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at,rowid LIMIT 1").fetchone()
             if row is None:
                 return None
-            connection.execute("UPDATE jobs SET status='running',started_at=? WHERE job_id=? AND status='queued'", (now(), row['job_id']))
+            connection.execute("UPDATE jobs SET status='running',started_at=?,source_files=? WHERE job_id=? AND status='queued'",
+                (now(), json.dumps({'required': True, 'relative_paths': None}) if row['source_kind'] == 'url_files' else '[]', row['job_id']))
             self.log(connection, row['job_id'], '전송 시작')
             self.event(connection, row['job_id'], 'job.started')
             self.commit(connection)
         job = self.get(row['job_id'])
-        # 실행 스레드에만 manifest를 전달하며 조회/API/이벤트에는 포함하지 않는다.
-        if job['source_kind'] == 'url_files':
-            job['source_files'] = json.loads(row['source_files'])
         return job
+
+    def request_source(self, job_id, relative_paths, rclone_fallback=False):
+        request = {'required': True, 'relative_paths': relative_paths}
+        if rclone_fallback:
+            request['rclone_fallback'] = True
+        with closing(self.database.connect()) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute("UPDATE jobs SET source_files=? WHERE job_id=? AND status='running' AND cancel_requested=0",
+                (json.dumps(request), job_id))
+            self.event(connection, job_id, 'job.progress')
+            self.commit(connection)
+
+    def supply_source(self, job_id, session_id, source_files=None, error_message=None,
+                      allow_rclone_fallback=False, fallback_source=None):
+        files = validate_files(source_files) if source_files is not None else None
+        if error_message is not None and (not isinstance(error_message, str) or not error_message):
+            raise ValueError('소스 발급 오류 내용이 필요합니다.')
+        with closing(self.database.connect()) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT * FROM jobs WHERE job_id=?', (job_id,)).fetchone()
+            if row is None:
+                return None
+            request = json.loads(row['source_files'])
+            if (row['session_id'] != session_id or row['status'] != 'running' or row['cancel_requested'] or
+                    row['source_kind'] != 'url_files' or not isinstance(request, dict) or not request.get('required')):
+                raise ConflictError('현재 세션의 실행 중 소스 요청에만 응답할 수 있습니다.')
+            paths = request.get('relative_paths')
+            if files is not None and paths is not None and {f['relative_path'] for f in files} != set(paths):
+                raise ValueError('요청한 만료 파일만 전달해주세요.')
+            if request.get('rclone_fallback'):
+                if files is not None or error_message is not None:
+                    raise ValueError('요청한 폴백 Rclone 원본 경로만 전달해주세요.')
+                if fallback_source is not None:
+                    try:
+                        remote_path(fallback_source)
+                    except ValueError:
+                        fallback_source = None
+                response = {'fallback_source': fallback_source}
+            elif files is None and error_message is None:
+                raise ValueError('요청한 URL 파일 또는 발급 오류가 필요합니다.')
+            elif error_message is not None and not allow_rclone_fallback:
+                message = str(error_message)
+                connection.execute("UPDATE jobs SET status='failed',finished_at=?,error_message=?,error_type=?,source_files='{}' WHERE job_id=?",
+                    (now(), message, classify_error(message), job_id))
+                self.log(connection, job_id, message)
+                self.event(connection, job_id, 'job.failed')
+                response = None
+            else:
+                response = ({'files': files, 'error': error_message} if allow_rclone_fallback else files)
+            if response is not None:
+                connection.execute('UPDATE jobs SET source_files=? WHERE job_id=?',
+                    (json.dumps(response, ensure_ascii=False), job_id))
+            self.commit(connection)
+        return self.get(job_id)
+
+    def take_source(self, job_id):
+        """실행 스레드가 URL을 인수하면 DB에는 비밀 자료를 남기지 않는다."""
+        with closing(self.database.connect()) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT status,cancel_requested,source_files FROM jobs WHERE job_id=?', (job_id,)).fetchone()
+            files = json.loads(row['source_files']) if row else None
+            ready = isinstance(files, list) or (isinstance(files, dict) and not files.get('required'))
+            if not row or row['status'] != 'running' or row['cancel_requested'] or not ready or not files:
+                return None
+            connection.execute("UPDATE jobs SET source_files='{}' WHERE job_id=?", (job_id,))
+            connection.commit()
+        return files
+
+    def rclone_fallback(self, job_id, stage):
+        previous = 'started' if stage in ('completed', 'failed') else None
+        with closing(self.database.connect()) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            changed = connection.execute(
+                "UPDATE jobs SET rclone_fallback_status=? WHERE job_id=? AND status='running' AND cancel_requested=0 "
+                "AND rclone_fallback_status IS ?", (stage, job_id, previous))
+            if changed.rowcount:
+                self.log(connection, job_id, HTTP_FALLBACK_MESSAGES[stage])
+                self.event(connection, job_id, 'job.progress')
+            self.commit(connection)
+        return bool(changed.rowcount)
 
     def progress(self, job_id, stats):
         def number(key, integer=False):
@@ -369,7 +417,7 @@ class JobStore:
                 return
             status = 'cancelled' if row['cancel_requested'] else ('completed' if exit_code == 0 and error is None else 'failed')
             message = None if status in ('completed', 'cancelled') else (error or f'Rclone 종료 코드 {exit_code}')
-            connection.execute('UPDATE jobs SET status=?,finished_at=?,speed=0,eta=NULL,rclone_exit_code=?,error_message=?,error_type=? WHERE job_id=?',
+            connection.execute("UPDATE jobs SET status=?,finished_at=?,speed=0,eta=NULL,rclone_exit_code=?,error_message=?,error_type=?,source_files='[]' WHERE job_id=?",
                                (status, now(), exit_code, message, classify_error(message) if message else None, job_id))
             self.log(connection, job_id, f'전송 종료: {status}')
             if message:

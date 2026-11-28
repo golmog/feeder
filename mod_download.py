@@ -35,6 +35,8 @@ class ModuleDownload(PluginModuleBase):
     @staticmethod
     def _ad_hash(value):
         value = str(value or '').strip()
+        if not re.fullmatch(r'[0-9a-fA-F]{40}|[A-Za-z2-7]{32}', value):
+            return ''
         normalized = (FeederUtil.extract_info_hash('magnet:?xt=urn:btih:' + value) or '').lower()
         return normalized if re.fullmatch(r'[0-9a-f]{40}', normalized) else ''
 
@@ -43,141 +45,256 @@ class ModuleDownload(PluginModuleBase):
         return hashlib.sha256(json.dumps({column.name: getattr(item, column.name)
             for column in ModelDownload.__table__.columns}, sort_keys=True, default=str).encode()).hexdigest()
 
+    class _SourcePaths:
+        """경로별 직접 소유 수와 하위 소유 수를 관리한다."""
+        def __init__(self):
+            self.paths = {}
+            self.base = {}
+            self.overlays = {}
+
+        @staticmethod
+        def _parents(path):
+            return (path[:index] for index, char in enumerate(path) if char == '/' and index)
+
+        @classmethod
+        def _adjust(cls, index, path, delta):
+            if not path:
+                return
+            for prefix in (*cls._parents(path), path):
+                counts = index.setdefault(prefix, [0, 0])
+                counts[0] += delta if prefix == path else 0
+                counts[1] += delta
+                if counts == [0, 0]:
+                    del index[prefix]
+
+        def update(self, item, ad_paths):
+            old, old_engine, old_remote = self.paths.pop(item.id, ('', None, ''))
+            self._adjust(self.base, old, -1)
+            if old_remote:
+                overlay = self.overlays[old_engine]
+                self._adjust(overlay, old, 1)
+                self._adjust(overlay, old_remote, -1)
+
+            state = item.upload_state or {}
+            if item.status in ('completed', 'cancelled', 'blocked', 'failed') and not state.get('worker'):
+                return
+            path = str(item.local_path or state.get('local_path') or '').rstrip('/')
+            engine = item.current_engine_name
+            remote = ''
+            if engine in ad_paths and not state.get('worker') and not state.get('phase'):
+                remote = ad_paths[engine].get(ModuleDownload._ad_hash(item.infohash), '')
+            self.paths[item.id] = (path, engine, remote)
+            self._adjust(self.base, path, 1)
+            if remote:
+                overlay = self.overlays.setdefault(engine, {})
+                self._adjust(overlay, path, -1)
+                self._adjust(overlay, remote, 1)
+
+        def shared(self, path, item_id, ad_engine=None):
+            if not path:
+                return False
+            overlay = self.overlays.get(ad_engine, {})
+            count = self.base.get(path, (0, 0))[1] + overlay.get(path, (0, 0))[1]
+            for prefix in self._parents(path):
+                count += self.base.get(prefix, (0, 0))[0] + overlay.get(prefix, (0, 0))[0]
+            own, owner_engine, remote = self.paths.get(item_id, ('', None, ''))
+            if remote and ad_engine == owner_engine:
+                own = remote
+            if own and (path == own or path.startswith(own + '/') or own.startswith(path + '/')):
+                count -= 1
+            return count > 0
+
     @staticmethod
-    def _ad_candidates(engine_name=None):
-        """선택 엔진 목록을 infohash로 비교한다. 작업 ID는 원격 명령의 대상으로만 사용한다."""
-        remote, engines = [], {}
-        for config in FeederUtil.get_downloaders():
-            if (not config.get('enabled', True) or
-                    config.get('engine_type') not in ('alldebrid', 'qbittorrent', 'cd2', 'pikpak') or
-                    (engine_name is None and config.get('engine_type') != 'alldebrid') or
-                    (engine_name and config.get('name') != engine_name)):
-                continue
+    def _ad_remote_index(tasks, engine_name, engine_type, completed_only=False):
+        by_hash, by_id, rows = {}, {}, []
+        for task in tasks:
+            FeederUtil.cooperate()
+            if not isinstance(task, dict) or not task.get('task_id'):
+                raise ValueError(f'{engine_name} 원격 목록 형식 오류: 실행을 보류합니다.')
+            value = ModuleDownload._ad_hash(task.get('hash'))
+            row = dict(task, engine_name=engine_name, engine_type=engine_type, sync_hash=value)
+            by_id.setdefault(str(task['task_id']), []).append(row)
+            if not completed_only or task.get('status') == 'completed':
+                rows.append(row)
+                by_hash.setdefault(value, []).append(row)
+        return rows, by_hash, by_id
+
+    @staticmethod
+    def _ad_unique_paths(by_hash):
+        paths = {}
+        for value, rows in by_hash.items():
+            FeederUtil.cooperate()
+            if value and len(rows) == 1 and rows[0].get('source_path'):
+                paths[value] = str(rows[0]['source_path']).rstrip('/')
+        return paths
+
+    @staticmethod
+    def _ad_candidate(task, matches, remote_count, paths):
+        value, name, tid = task['sync_hash'], task['engine_name'], str(task['task_id'])
+        pikpak = task['engine_type'] == 'pikpak'
+        candidate = {key: task.get(key) for key in (
+            'engine_name', 'engine_type', 'task_id', 'source_path', 'source_file_id', 'source_kind', 'filename')}
+        candidate.update(hash=value, remote_status=task.get('status'), action='skip', reason='미등록: 대응 DB 기록 없음',
+                         item_id=None, registered=bool(matches))
+        if len(matches) > 1 or (value and remote_count > 1):
+            candidate['reason'] = '동일 해시의 복수 DB 또는 같은 엔진 후보'
+            return candidate
+        if not matches:
+            if not value:
+                candidate['reason'] = ('대응 DB 기록/연결 정보 없음 · 건너뜀' if pikpak
+                                       else '원격 infohash 없음/무효 · 작업 ID로 귀속하지 않음')
+            return candidate
+        item = next(iter(matches))
+        state = item.upload_state or {}
+        source = state.get('download_source') or {}
+        path = str(task.get('source_path') or '').rstrip('/')
+        candidate.update(item_id=item.id, title=item.title, status=item.status,
+                         current_engine_name=item.current_engine_name, error_message=item.error_message,
+                         revision=ModuleDownload._ad_revision(item))
+        worker = state.get('worker') or {}
+        busy = bool(state.get('phase') or state.get('staging_local_path') or (worker and not worker.get('settled') and
+                    worker.get('submission') not in ('new', 'rejected')))
+        shared = paths.shared(path, item.id, name if task['engine_type'] == 'alldebrid' else None)
+        if shared or busy:
+            candidate['reason'] = '다른 활성 작업과 소스 공유/워커·전송 진행 충돌'
+        elif item.status == 'completed':
+            manifest = item.video_manifest or {}
+            duplicate = manifest.get('stored') is False and bool(manifest.get('duplicate_of'))
+            if item.destination_type == 'local':
+                candidate['reason'] = '로컬 최종 완료: 보존'
+            elif (value and task['status'] == 'completed' and task['engine_type'] != 'pikpak' and item.destination_type and item.completed_time and item.gdrive_complete_path and
+                  (manifest.get('stored') is True or duplicate)):
+                reason = '중복 전송 생략 완료' if duplicate else '비로컬 최종 보관 완료'
+                candidate.update(action='delete', reason=f'{reason}: 원격 잔여·원본 삭제 후보')
+            else:
+                candidate['reason'] = '최종 보관 완료 증거 미확정: 보존'
+        elif (item.current_engine_name == name and str(item.engine_task_id) == tid and
+              item.status != 'pending'):
+            candidate['reason'] = '이미 같은 엔진 작업에 연결됨'
+        elif task.get('status') != 'completed':
+            candidate['reason'] = '원격 다운로드 진행/대기: 보존'
+        elif item.status not in ('pending', 'upload_held', 'downloaded', 'waiting_transporter',
+                                  'pending_local_staging', 'pending_upload', 'pending_relay'):
+            candidate['reason'] = f'DB 상태 {item.status} · 자동 연결 보류'
+        elif name not in (item.priority_chain or []):
+            candidate['reason'] = '기존 프로필 체인에 해당 엔진 없음'
+        elif (state.get('registration_wait') or {}).get('uncertain'):
+            candidate['reason'] = '원격 접수 여부 미확정'
+        else:
+            foreign = ((source.get('task_id') and (source.get('engine_name') != name or str(source.get('task_id')) != tid)) or
+                       (item.engine_task_id and (item.current_engine_name != name or str(item.engine_task_id) != tid)))
+            if foreign:
+                candidate.update(action='manual_merge' if item.status == 'pending' else 'skip',
+                    reason='다른 원격 체크포인트 충돌: ' + str(source.get('engine_name') or item.current_engine_name) +
+                           ' / ' + str(source.get('task_id') or item.engine_task_id) + ' · 항목별 선택 확인 필요')
+            else:
+                candidate.update(action='merge', reason='기존 DB 행을 확인된 엔진 작업에 연결')
+        return candidate
+
+    @staticmethod
+    def _ad_candidates(engine_name=None, progress=None, snapshot=None):
+        report = progress or (lambda *args, **kwargs: None)
+        configs = [config for config in FeederUtil.get_downloaders()
+                   if config.get('enabled', True)
+                   and config.get('engine_type') in ('alldebrid', 'qbittorrent', 'cd2', 'pikpak')
+                   and (engine_name is not None or config['engine_type'] == 'alldebrid')
+                   and (not engine_name or config.get('name') == engine_name)]
+        if not configs:
+            raise ValueError('선택한 활성 엔진이 없습니다.')
+        remote, engines, remote_hashes, remote_ids, ad_paths = [], {}, {}, {}, {}
+        for index, config in enumerate(configs):
+            FeederUtil.cooperate()
+            name = config['name']
+            report('remote', index, len(configs), engine=name, waiting=True)
             engine = DownloadUtil.create_engine(config)
             if engine is None:
-                raise ValueError(f'{config["name"]} 엔진을 준비하지 못했습니다.')
-            tasks, error = engine.get_status()
-            if (error or not isinstance(tasks, list) or
-                    (not getattr(engine, 'status_list_complete', True) and config['engine_type'] != 'cd2')):
-                raise ValueError(f'{config["name"]} 원격 목록 오류/불완전: 실행을 보류합니다.')
-            engines[config['name']] = engine
-            for task in tasks:
-                if not isinstance(task, dict) or not task.get('task_id'):
-                    raise ValueError(f'{config["name"]} 원격 목록 형식 오류: 실행을 보류합니다.')
-                if engine_name is not None or task.get('status') == 'completed':
-                    remote.append(dict(task, engine_name=config['name'], engine_type=config['engine_type']))
-        if not engines:
-            raise ValueError('선택한 활성 엔진이 없습니다.')
+                raise ValueError(f'{name} 엔진을 준비하지 못했습니다.')
+            tasks, error = DownloadUtil.engine_status(engine)
+            if error or not isinstance(tasks, list):
+                raise ValueError(f'{name} 원격 목록 오류: {error or "목록 형식 오류"}')
+            engines[name] = engine
+            rows, hashes, ids = ModuleDownload._ad_remote_index(tasks, name, config['engine_type'], engine_name is None)
+            remote.extend(rows)
+            remote_hashes[name], remote_ids[name] = hashes, ids
+            if config['engine_type'] == 'alldebrid':
+                ad_paths[name] = ModuleDownload._ad_unique_paths(hashes)
+            report('remote', index + 1, len(configs), engine=name)
+
+        report('db', 0, None, waiting=True)
         rows = db.session.query(ModelDownload).populate_existing().all()
-        by_hash = {}
-        for item in rows:
+        by_id, by_hash, pikpak_ids = {}, {}, {}
+        paths = ModuleDownload._SourcePaths()
+        for index, item in enumerate(rows, 1):
+            FeederUtil.cooperate()
+            by_id[item.id] = item
             value = ModuleDownload._ad_hash(item.infohash)
             if value:
                 by_hash.setdefault(value, []).append(item)
-        remote_hashes = {}
-        for task in remote:
-            value = ModuleDownload._ad_hash(task.get('hash'))
-            key = (task['engine_name'], value)
-            remote_hashes[key] = remote_hashes.get(key, 0) + 1
-        candidates = []
-        for task in remote:
-            value = ModuleDownload._ad_hash(task.get('hash'))
-            candidate = {k: task.get(k) for k in ('engine_name', 'engine_type', 'task_id', 'source_path', 'filename')}
-            candidate.update(hash=value, action='skip', reason='미등록: 대응 DB 기록 없음', item_id=None)
-            matches = by_hash.get(value, []) if value else []
-            candidate['registered'] = bool(matches)
-            if not value:
-                candidate['reason'] = '원격 infohash 미확인 · ID만으로 병합/삭제하지 않으며 기존 후처리는 유지합니다.'
-            elif len(matches) > 1 or remote_hashes[(task['engine_name'], value)] > 1:
-                candidate['reason'] = '동일 해시의 복수 DB 또는 같은 엔진 후보'
-            elif len(matches) == 1:
-                item = matches[0]
-                state = item.upload_state or {}
-                source = state.get('download_source') or {}
-                name, tid = task['engine_name'], str(task['task_id'])
-                path = str(task.get('source_path') or '').rstrip('/')
-                candidate.update(item_id=item.id, title=item.title, status=item.status,
-                    revision=ModuleDownload._ad_revision(item))
-                worker = state.get('worker') or {}
-                busy = bool(state.get('phase') or (worker and not worker.get('settled') and
-                    worker.get('submission') not in ('new', 'rejected')))
-                shared = False
-                for other in rows:
-                    other_state = other.upload_state or {}
-                    if other.id == item.id or (other.status in ('completed', 'cancelled', 'blocked', 'failed') and not other_state.get('worker')):
-                        continue
-                    other_path = str(other.local_path or other_state.get('local_path') or '').rstrip('/')
-                    # Pending legacy AD paths may be stale; use the same full, hash-based snapshot.
-                    if (task['engine_type'] == 'alldebrid' and other.current_engine_name == name and
-                            not other_state.get('worker') and not other_state.get('phase')):
-                        other_sources = [r for r in remote if r['engine_name'] == name and
-                                         ModuleDownload._ad_hash(r.get('hash')) == ModuleDownload._ad_hash(other.infohash)]
-                        if len(other_sources) == 1 and other_sources[0].get('source_path'):
-                            other_path = str(other_sources[0]['source_path']).rstrip('/')
-                    if path and other_path and (path == other_path or path.startswith(other_path + '/') or other_path.startswith(path + '/')):
-                        shared = True
-                        break
-                source_names = [str(task.get('filename') or '')]
-                if task['engine_type'] == 'alldebrid':
-                    source_names.append(f"{task.get('filename')} ({tid})")
-                source_ok = bool(path and task.get('filename') and ':' in path and
-                                 path.rsplit('/', 1)[-1] in source_names)
-                if shared or busy:
-                    candidate['reason'] = '다른 활성 작업과 소스 공유/워커·전송 진행 충돌'
-                elif item.status == 'completed':
-                    if item.destination_type == 'local':
-                        candidate['reason'] = '로컬 최종 완료: 보존'
-                    elif (item.destination_type and item.completed_time and item.gdrive_complete_path and
-                          (item.video_manifest or {}).get('stored') is True):
-                        candidate.update(action='delete', reason='비로컬 최종 보관 완료: 원격 잔여·원본 삭제 후보')
-                    else:
-                        candidate['reason'] = '최종 보관 완료 증거 미확정: 보존'
-                elif (item.current_engine_name == name and str(item.engine_task_id) == tid and
-                      item.status != 'pending'):
-                    candidate['reason'] = '이미 같은 엔진 작업에 연결됨'
-                elif task.get('status') != 'completed':
-                    candidate['reason'] = '원격 다운로드 진행/대기: 보존'
-                elif task['engine_type'] == 'alldebrid' and not source_ok:
-                    candidate['reason'] = '원본 경로 미확정'
-                elif item.status not in ('pending', 'upload_held', 'downloaded', 'waiting_transporter',
-                                          'pending_local_staging', 'pending_upload', 'pending_relay'):
-                    candidate['reason'] = '다운로드/워커 진행 또는 부적합한 상태'
-                elif name not in (item.priority_chain or []):
-                    candidate['reason'] = '기존 프로필 체인에 해당 엔진 없음'
-                elif (state.get('registration_wait') or {}).get('uncertain'):
-                    candidate['reason'] = '원격 접수 여부 미확정'
-                else:
-                    foreign = ((source.get('task_id') and (source.get('engine_name') != name or str(source.get('task_id')) != tid)) or
-                               (item.engine_task_id and (item.current_engine_name != name or str(item.engine_task_id) != tid)))
-                    if foreign:
-                        candidate.update(action='manual_merge' if item.status == 'pending' else 'skip',
-                            reason='다른 원격 체크포인트 충돌: ' + str(source.get('engine_name') or item.current_engine_name) +
-                                   ' / ' + str(source.get('task_id') or item.engine_task_id) + ' · 항목별 선택 확인 필요')
-                    else:
-                        candidate.update(action='merge', reason='유일 해시: 기존 행을 업로드 경로로 연결')
+            source = (item.upload_state or {}).get('download_source') or {}
+            for name, tid in ((item.current_engine_name, item.engine_task_id),
+                              (source.get('engine_name'), source.get('task_id'))):
+                if name and tid:
+                    pikpak_ids.setdefault((name, str(tid)), {})[item.id] = item
+            report('db', index, len(rows))
+        report('paths', 0, len(rows))
+        for index, item in enumerate(rows, 1):
+            FeederUtil.cooperate()
+            paths.update(item, ad_paths)
+            report('paths', index, len(rows))
+
+        candidates, counts = [], dict.fromkeys(('merge', 'manual_merge', 'delete', 'skip'), 0)
+        report('candidates', 0, len(remote), **counts)
+        for index, task in enumerate(remote, 1):
+            FeederUtil.cooperate()
+            value, name = task['sync_hash'], task['engine_name']
+            matches = by_hash.get(value, [])
+            if not value and task['engine_type'] == 'pikpak':
+                matches = pikpak_ids.get((name, str(task['task_id'])), {}).values()
+            candidate = ModuleDownload._ad_candidate(task, matches, len(remote_hashes[name].get(value, ())), paths)
             candidates.append(candidate)
+            counts[candidate['action']] += 1
+            report('candidates', index, len(remote), **counts)
         if engine_name is not None:
-            observed = {(task['engine_name'], str(task['task_id'])) for task in remote}
-            for item in rows:
-                if (item.current_engine_name in engines and item.engine_task_id and
-                        getattr(engines[item.current_engine_name], 'status_list_complete', True) and
-                        item.status not in ('completed', 'cancelled', 'blocked', 'failed') and
-                        (item.current_engine_name, str(item.engine_task_id)) not in observed):
-                    candidates.append(dict(engine_name=item.current_engine_name, task_id=str(item.engine_task_id),
-                        hash=ModuleDownload._ad_hash(item.infohash), source_path=item.local_path,
-                        filename=item.file_name, item_id=item.id, title=item.title, status=item.status,
-                        revision=ModuleDownload._ad_revision(item), action='skip',
-                        reason='DB 활성 작업만 존재 · 원격 전체 목록에서 미발견: 기존 작업 보존'))
             for name, engine in engines.items():
                 if not getattr(engine, 'status_list_complete', True):
                     candidates.append(dict(engine_name=name, task_id='', item_id=None, action='skip',
                         reason='부분 목록 · 수신한 작업만 확인하며, 미수신 DB 작업의 부재는 판단하지 않습니다.'))
+        if snapshot is not None:
+            snapshot.update(by_id=by_id, by_hash=by_hash, paths=paths, ad_paths=ad_paths,
+                            remote_ids=remote_ids)
         return candidates, engines
 
+    _SYNC_DELETE_BATCH = 25
+
     @staticmethod
-    def _ad_reabsorb(selected=None, confirm_delete=False, engine_name=None):
-        owner = 'ad-reabsorb:' + uuid.uuid4().hex
-        locked = False
+    def _ad_delete_batch(engine, name, engine_type, engine_name, snapshot):
+        tasks, error = DownloadUtil.engine_status(engine)
+        if error or not isinstance(tasks, list):
+            raise ValueError(str(error or '원격 목록 형식 오류'))
+        if not getattr(engine, 'status_list_complete', True) and engine_type != 'cd2':
+            raise ValueError('원격 목록 불완전')
+        _, hashes, ids = ModuleDownload._ad_remote_index(tasks, name, engine_type, engine_name is None)
+        if engine_type == 'alldebrid':
+            # 원격 경로가 달라진 해시의 활성 경로만 갱신한다.
+            old = snapshot['ad_paths'][name]
+            latest = ModuleDownload._ad_unique_paths(hashes)
+            snapshot['ad_paths'][name] = latest
+            for value in old.keys() | latest.keys():
+                FeederUtil.cooperate()
+                if old.get(value) != latest.get(value):
+                    for item in snapshot['by_hash'].get(value, ()):
+                        FeederUtil.cooperate()
+                        if item.current_engine_name == name:
+                            snapshot['paths'].update(item, snapshot['ad_paths'])
+        return hashes, ids
+
+    @staticmethod
+    def _ad_reabsorb(selected=None, confirm_delete=False, engine_name=None, progress=None, job_id=None):
+        report = progress or (lambda *args, **kwargs: None)
+        owner = 'engine-sync:' + job_id if job_id else 'ad-reabsorb:' + uuid.uuid4().hex
+        locked = acquired = False
+        results, counts = [], dict.fromkeys(('success_count', 'failed_count', 'skip_count', 'conflict_count'), 0)
+        outcome_keys = {'success': 'success_count', 'fail': 'failed_count', 'skip': 'skip_count'}
         try:
             if selected is not None:
                 control = FeederUtil.get_download_control_state()
@@ -187,44 +304,97 @@ class ModuleDownload(PluginModuleBase):
                 locked = FeederUtil.acquire_runtime_lock('download_pipeline', owner, stale_after=None)
                 if not locked:
                     raise ValueError('다른 파이프라인 작업이 실행 중입니다.')
-            candidates, engines = ModuleDownload._ad_candidates(engine_name)
+                acquired = TaskDownload._run_mutex.acquire(blocking=False)
+                if not acquired or not FeederUtil.is_download_paused():
+                    raise ValueError('다른 실행 중이거나 사용자 중단 상태가 아닙니다.')
+            snapshot = {}
+            candidates, engines = ModuleDownload._ad_candidates(engine_name, progress, snapshot)
             if selected is None:
                 return {'ret': 'success', 'candidates': candidates, 'engine_name': engine_name or ''}
-            results = []
+
+            fields = ('engine_name', 'task_id', 'hash', 'source_path', 'item_id', 'revision', 'action')
+            def key(row):
+                values = tuple(row.get(field) for field in fields)
+                return values if all(value is None or type(value) in (str, int) for value in values) else None
+
+            index = {}
+            for candidate in candidates:
+                FeederUtil.cooperate()
+                index.setdefault(key(candidate), candidate)
+                counts['conflict_count'] += candidate['action'] == 'manual_merge'
+            batches, attempted = {}, set()
+            paths = snapshot['paths']
+            report('apply', 0, len(selected), **counts)
+            last_error = ''
             for chosen in selected:
-                candidate = next((c for c in candidates if all(c.get(k) == chosen.get(k) for k in
-                    ('engine_name', 'task_id', 'hash', 'source_path', 'item_id', 'revision', 'action'))), None)
-                result = dict(engine_name=chosen.get('engine_name'), task_id=chosen.get('task_id'), result='skip')
-                current = db.session.get(ModelDownload, candidate['item_id'], populate_existing=True) if candidate and candidate['item_id'] else None
+                FeederUtil.cooperate()
+                candidate = index.get(key(chosen))
+                name, task_id = chosen.get('engine_name'), chosen.get('task_id')
+                report('apply', len(results), len(selected), engine=name, task_id=task_id, last_error=last_error, **counts)
+                result = dict(engine_name=name, task_id=task_id, result='skip')
+                item_id = candidate['item_id'] if candidate else None
+                current = db.session.get(ModelDownload, item_id, populate_existing=True) if item_id in snapshot['by_id'] else None
+                if current is not None:
+                    paths.update(current, snapshot['ad_paths'])
                 if candidate is None or candidate['action'] not in ('merge', 'manual_merge', 'delete'):
                     result['reason'] = '미리보기 이후 변경/이미 처리/안전 후보 아님'
                 elif current is None or ModuleDownload._ad_revision(current) != candidate['revision']:
                     result['reason'] = '미리보기 이후 DB 변경/이미 처리'
+                elif paths.shared(str(candidate['source_path'] or '').rstrip('/'), current.id,
+                                  name if candidate['engine_type'] == 'alldebrid' else None):
+                    result['reason'] = '다른 활성 작업과 소스 공유/워커·전송 진행 충돌'
                 elif candidate['action'] == 'delete':
+                    remote_key = (name, str(task_id))
                     if not confirm_delete:
                         result['reason'] = '원격 잔여·원본 삭제 명시적 확인 없음'
+                    elif remote_key in attempted:
+                        result['reason'] = '이미 확인한 원격 작업'
+                    elif len(snapshot['remote_ids'][name].get(str(task_id), ())) != 1:
+                        result['reason'] = '원격 작업 ID 불일치/중복'
                     else:
-                        # 삭제 직전 같은 ID/hash/완료를 다시 확인한다. 다른 ID로 대체하지 않는다.
-                        refreshed, engines = ModuleDownload._ad_candidates(engine_name)
-                        if not any(c == candidate for c in refreshed):
-                            result['reason'] = '삭제 직전 DB/소스 귀속 변경'
-                            results.append(result)
-                            continue
-                        engine = engines[candidate['engine_name']]
-                        tasks, error = engine.get_status()
-                        exact = [t for t in tasks if str(t.get('task_id')) == str(candidate['task_id']) and
-                                 ModuleDownload._ad_hash(t.get('hash')) == candidate['hash']]
-                        if (error or len(exact) != 1 or (not getattr(engine, 'status_list_complete', True) and
-                                                       candidate['engine_type'] != 'cd2')):
+                        attempted.add(remote_key)
+                        engine = engines[name]
+                        remaining, hashes, ids, error = batches.get(name, (0, {}, {}, ''))
+                        if not remaining:
+                            report('delete_scan', len(results), len(selected), engine=name, task_id=task_id,
+                                   waiting=True, last_error=last_error, **counts)
+                            try:
+                                hashes, ids = ModuleDownload._ad_delete_batch(engine, name, candidate['engine_type'],
+                                                                               engine_name, snapshot)
+                                error = ''
+                            except Exception as exc:
+                                hashes, ids, error = {}, {}, str(exc)
+                                logger.warning('[엔진·DB 동기화] %s 원격 재조회 실패: %s', name, exc)
+                            remaining = ModuleDownload._SYNC_DELETE_BATCH
+                            # 원격 조회 중 바뀐 대상 행도 삭제 직전에 확인한다.
+                            current = db.session.get(ModelDownload, item_id, populate_existing=True)
+                            if current is not None:
+                                paths.update(current, snapshot['ad_paths'])
+                        batches[name] = remaining - 1, hashes, ids, error
+                        task_rows = ids.get(str(task_id), ())
+                        if error:
+                            result['reason'] = '삭제 직전 원격 상태 확인 실패: ' + error
+                        elif len(task_rows) != 1 or task_rows[0]['sync_hash'] != candidate['hash']:
                             result['reason'] = '삭제 직전 원격 상태 불일치/불완전'
+                        elif current is None or ModuleDownload._ad_candidate(
+                                task_rows[0], [current], len(hashes.get(candidate['hash'], ())), paths) != candidate:
+                            result['reason'] = '삭제 직전 DB/소스 귀속 변경'
                         else:
-                            options = {'delete_files': True} if candidate['engine_type'] in ('qbittorrent', 'cd2', 'pikpak') else {}
-                            ok = engine.delete_task(str(candidate['task_id']), **options)
-                            result.update(result='success' if ok else 'fail', reason='원격 잔여·원본 삭제' if ok else '원격 삭제 실패')
+                            report('apply', len(results), len(selected), engine=name, task_id=task_id,
+                                   last_error=last_error, **counts)
+                            options = {'delete_files': True} if candidate['engine_type'] in ('qbittorrent', 'cd2') else {}
+                            try:
+                                ok = engine.delete_task(str(task_id), **options)
+                                result.update(result='success' if ok else 'fail',
+                                              reason='원격 잔여·원본 삭제' if ok else '원격 삭제 실패')
+                                if ok:
+                                    ids.pop(str(task_id), None)
+                            except Exception as exc:
+                                result.update(result='fail', reason=str(exc))
                 elif candidate['action'] == 'manual_merge' and not chosen.get('manual_confirm'):
                     result['reason'] = '다른 원격 체크포인트의 항목별 확인 없음'
                 else:
-                    item = db.session.get(ModelDownload, candidate['item_id'])
+                    item = current
                     state = dict(item.upload_state or {})
                     previous = state.get('download_source') or {}
                     if previous and (previous.get('engine_name') != candidate['engine_name'] or
@@ -236,7 +406,10 @@ class ModuleDownload(PluginModuleBase):
                         state['source_history'] = list(state.get('source_history') or []) + [{
                             'engine_name': item.current_engine_name, 'task_id': item.engine_task_id, 'local_path': item.local_path}]
                     state['download_source'] = {'engine_name': candidate['engine_name'], 'task_id': str(candidate['task_id']),
-                                                'source_path': candidate['source_path'], 'upload_path': item.gdrive_upload_path}
+                                                'source_path': candidate['source_path'],
+                                                'upload_path': (previous.get('upload_path', '') if previous.get('engine_name') == candidate['engine_name']
+                                                    else FeederUtil.get_download_subpath(FeederUtil.get_item_profile(item), candidate['engine_name'], item)),
+                                                **{key: candidate[key] for key in ('source_file_id', 'source_kind') if candidate.get(key)}}
                     state.pop('registration_wait', None)
                     state.pop('hold', None)
                     item.upload_state = state
@@ -249,18 +422,23 @@ class ModuleDownload(PluginModuleBase):
                     item.error_message = None
                     item.last_status_time = datetime.now()
                     db.session.commit()
+                    paths.update(item, snapshot['ad_paths'])
                     result.update(result='success', reason='기존 행 연결 → 기존 다운로드 완료 후처리 대기')
                 results.append(result)
-                logger.info('[엔진·DB 동기화] %s/%s %s · %s', result['engine_name'], result['task_id'], result['result'], result.get('reason', ''))
-            return {'ret': 'success', 'results': results, 'success_count': sum(r['result'] == 'success' for r in results),
-                    'failed_count': sum(r['result'] == 'fail' for r in results),
-                    'skip_count': sum(r['result'] == 'skip' for r in results),
-                    'conflict_count': sum(c['action'] == 'manual_merge' for c in candidates)}
+                counts[outcome_keys[result['result']]] += 1
+                if result['result'] == 'fail':
+                    last_error = result['reason']
+                logger.info('[엔진·DB 동기화] %s/%s %s · %s', name, task_id, result['result'], result['reason'])
+                report('apply', len(results), len(selected), engine=name, task_id=task_id,
+                       last_error=last_error, **counts)
+            return {'ret': 'success', 'results': results, **counts}
         except Exception as exc:
             db.session.rollback()
             logger.exception('[엔진·DB 동기화] 처리 실패')
-            return {'ret': 'fail', 'msg': str(exc) if isinstance(exc, ValueError) else '엔진·DB 동기화 실패: 플랫폼 로그 확인'}
+            return {'ret': 'fail', 'msg': str(exc), 'results': results, **counts}
         finally:
+            if acquired:
+                TaskDownload._run_mutex.release()
             if locked:
                 FeederUtil.release_runtime_lock('download_pipeline', owner)
 
@@ -281,6 +459,7 @@ class ModuleDownload(PluginModuleBase):
             f"{self.name}_max_staging_items": "10",
             f"{self.name}_upload_workers": "2",
             f"{self.name}_duplicate_min_video_size_mb": "100",
+            f"{self.name}_duplicate_delete_remote": "True",
             f"{self.name}_upload_root": "incoming",
             f"{self.name}_complete_root": "uploads",
             f"{self.name}_exclude_pattern": "",
@@ -318,7 +497,10 @@ class ModuleDownload(PluginModuleBase):
                 RemoteWorker.migrate_token()
                 # FF 재시작 후 남아 있을 수 있는 다운로드 파이프라인 런타임 락 초기화
                 FeederUtil.init_runtime_locks()
-                FeederUtil.reset_runtime_lock('download_pipeline')
+                # A live/queued batch can belong to a surviving Celery process. Never expire it on web reload.
+                control = FeederUtil.get_download_control_state()
+                if not control['pipeline_owner'].startswith(('cd2-batch:', 'engine-sync:')):
+                    FeederUtil.reset_runtime_lock('download_pipeline')
                 P.ModelSetting.set(f"{self.name}_is_running", "False")
                 P.ModelSetting.set(f"{self.name}_running_start_time", "0")
                 FeederUtil.init_sqlite_concurrency()
@@ -329,24 +511,13 @@ class ModuleDownload(PluginModuleBase):
                         DownloadBlock.start_cleanup(block.content_key)
 
                 stg_cnt = db.session.query(ModelDownload).filter_by(status='local_staging').update({'status': 'pending_local_staging'})
-                # 이전 세션에 접수된 원격 작업도 새 설정으로 재등록한다.
-                # 이미 복사를 마친 단계는 건드리지 않고 최종 이동 체크포인트를 보존한다.
-                for item in db.session.query(ModelDownload).filter_by(status='pending_upload').all():
-                    state = dict(item.upload_state or {})
-                    if state.get('phase') == 'copying' and state.get('worker'):
-                        state['restart_recopy'] = True
-                        item.upload_state = state
-
                 # 미완료 복사만 새 전송 대상으로 복원한다. 복사 완료 체크포인트는 최종 이동을 재개한다.
                 active_uploads = db.session.query(ModelDownload).filter_by(status='uploading').all()
                 up_cnt = len(active_uploads)
                 for item in active_uploads:
                     state = dict(item.upload_state or {})
                     if state.get('phase') == 'copying' and state.get('incoming'):
-                        if state.get('worker'):
-                            # 원격 실행 종료 확인 전에는 새 job/정리 명령을 제출하지 않는다.
-                            state['restart_recopy'] = True
-                        else:
+                        if not state.get('worker'):
                             state['cleanup_pending'] = True
                         item.upload_state = state
                     item.status = 'pending_upload'
@@ -466,6 +637,8 @@ class ModuleDownload(PluginModuleBase):
                 message = '진행 중인 작업의 최종 이동·정리를 마친 뒤 중단합니다.' if command == 'pause_pipeline' else ''
                 start_requested = False
                 if command == 'resume_pipeline':
+                    if control['pipeline_owner'].startswith(('cd2-batch:', 'engine-sync:')):
+                        return jsonify({'ret': 'warning', 'msg': '일괄 작업 종료 후 재개하세요.', 'control': control})
                     recovery = any(key in req.form for key in ('recover_lock', 'confirm_finished', 'expected_owner'))
                     if recovery:
                         expected_owner = req.form.get('expected_owner')
@@ -539,6 +712,15 @@ class ModuleDownload(PluginModuleBase):
             elif command == 'pikpak_rclone_auth':
                 return jsonify(PikPakEngine.rclone_auth_action(req.form.get('remote_name', ''),
                     req.form.get('username', ''), req.form.get('action', '')))
+
+            elif command in ('cd2_completed_batch_start', 'cd2_completed_batch_status'):
+                from .task_cd2_completed_batch import CD2CompletedBatch
+                name = req.form.get('engine_name', '')
+                try:
+                    job = (CD2CompletedBatch.start(name) if command.endswith('_start') else CD2CompletedBatch.status(name))
+                    return jsonify({'ret': 'success', 'job': job})
+                except ValueError as exc:
+                    return jsonify({'ret': 'warning', 'msg': str(exc)})
 
             elif command == 'test_downloader':
                 cfg_json = req.form.get('downloader_json', '{}')
@@ -728,14 +910,23 @@ class ModuleDownload(PluginModuleBase):
                         return jsonify({'ret': 'new'})
                 return jsonify(preview)
 
-            elif command in ('ad_reabsorb_preview', 'ad_reabsorb_apply', 'engine_sync_preview', 'engine_sync_apply'):
+            elif command in ('engine_sync_preview', 'engine_sync_apply', 'engine_sync_status',
+                             'ad_reabsorb_preview', 'ad_reabsorb_apply'):
+                from .task_engine_sync import EngineSyncJob
+                if command == 'engine_sync_status':
+                    return jsonify({'ret': 'success', 'job': EngineSyncJob.status(req.form.get('job_id'))})
                 selected = None
                 if command.endswith('_apply'):
                     selected = json.loads(req.form.get('selected', '[]'))
-                    if not isinstance(selected, list):
+                    if not isinstance(selected, list) or not all(isinstance(row, dict) for row in selected):
                         return jsonify({'ret': 'fail', 'msg': '선택 목록 형식 오류'})
-                engine_name = req.form.get('engine_name', '') if command.startswith('engine_sync_') else None
-                return jsonify(ModuleDownload._ad_reabsorb(selected, req.form.get('confirm_delete') == 'true', engine_name))
+                try:
+                    engine_name = req.form.get('engine_name', '') if command.startswith('engine_sync_') else None
+                    job = EngineSyncJob.start(engine_name, selected,
+                                              req.form.get('confirm_delete') == 'true')
+                    return jsonify({'ret': 'success', 'job': job})
+                except ValueError as exc:
+                    return jsonify({'ret': 'fail', 'msg': str(exc)})
 
             elif command == 'adopt_orphan':
                 task_id = req.form.get('task_id', '').strip()
@@ -766,7 +957,8 @@ class ModuleDownload(PluginModuleBase):
                     candidates, _ = ModuleDownload._ad_candidates()
                     remote = next((c for c in candidates if c['engine_name'] == engine_name and
                                    str(c['task_id']) == task_id and c['hash'] == ModuleDownload._ad_hash(thash)), None)
-                    if not remote or not remote.get('hash') or not remote.get('source_path') or not remote.get('filename'):
+                    url_mode = DownloadUtil.direct_url_enabled(DownloadUtil.create_engine(config))
+                    if not remote or not remote.get('hash') or (not url_mode and not remote.get('source_path')) or not remote.get('filename'):
                         return jsonify({'ret': 'fail', 'msg': 'AD 완료 원본 경로/해시를 확인하지 못했습니다.'})
                     source_path = remote['source_path']
 
@@ -774,8 +966,11 @@ class ModuleDownload(PluginModuleBase):
                 existing = None
                 if thash:
                     existing = ModelDownload.get_by_infohash(thash)
-                if not existing and task_id:
-                    existing = db.session.query(ModelDownload).filter_by(engine_task_id=task_id).first()
+                if not existing and task_id and thash:
+                    candidate = db.session.query(ModelDownload).filter_by(
+                        current_engine_name=engine_name, engine_task_id=task_id).first()
+                    if candidate and ModuleDownload._ad_hash(candidate.infohash) == ModuleDownload._ad_hash(thash):
+                        existing = candidate
                 if existing:
                     return jsonify({'ret': 'exist', 'msg': f'이미 큐에 등록되어 있는 작업입니다 (상태: {existing.status})'})
 
@@ -1076,127 +1271,75 @@ class ModuleDownload(PluginModuleBase):
                     return jsonify({'ret': 'fail', 'msg': '차단된 콘텐츠입니다. 차단 목록에서 해제하거나 정리 상태를 확인해주세요.'})
 
                 if action == 'redownload':
-                    return jsonify(TaskDownload.redownload(item_id))
+                    raw_chain = req.form.get('engine_chain')
+                    engine_chain = None
+                    if raw_chain is not None:
+                        try:
+                            engine_chain = json.loads(raw_chain)
+                        except ValueError:
+                            engine_chain = None
+                        if not isinstance(engine_chain, list):
+                            return jsonify({'ret': 'fail', 'msg': '다운로드 엔진 목록 형식을 확인해주세요.'})
+                    return jsonify(TaskDownload.redownload(item_id, req.form.get('profile_name', ''), engine_chain,
+                                                          req.form.get('delete_remote', 'false') == 'true',
+                                                          req.form.get('pikpak_vip_override', 'false') == 'true'))
 
-                if action in ('retry', 'delete', 'force_fail', 'force_complete') and (item.upload_state or {}).get('worker'):
+                if action == 'stop_transfer':
+                    return jsonify(UploadUtil.stop_transfer(item))
+
+                if action in ('delete', 'force_fail', 'force_complete') and (item.upload_state or {}).get('worker'):
                     try:
                         resumed = RemoteWorker.prepare_action(item, action)
                     except WorkerError as exc:
                         return jsonify({'ret': 'fail', 'msg': str(exc)})
                     if resumed:
-                        if action == 'retry':
-                            state = dict(item.upload_state or {})
-                            state.pop('engine_retry', None)
-                            item.upload_state = state
-                            db.session.commit()
                         return jsonify({'ret': 'success', 'msg': '복사를 반복하지 않고 최종 이동을 다시 시도합니다.'})
 
                 if action == 'retry':
-                    state = dict(item.upload_state or {})
-                    state.pop('engine_retry', None)
-                    item.upload_state = state
-                    source_subpath = FeederUtil.get_download_source_subpath(item)
-                    item.source_unavailable_since = None
-                    item.upload_retry_after = None
-                    item.transfer_error_type = None
-                    item.completed_time = None
-                    profile_name = req.form.get('profile_name', '').strip()
-                    selected_profile = None
-
-                    if profile_name:
-                        for p in FeederUtil.get_download_profiles():
-                            FeederUtil.cooperate()
-                            if p.get('name') == profile_name:
-                                selected_profile = p
-                                break
-                    if not selected_profile:
-                        selected_profile = FeederUtil.get_item_profile(item)
-                    elif profile_name:
-                        routing = dict((item.upload_state or {}).get('routing') or {}, profile_name=profile_name)
-                        item.upload_state = dict(item.upload_state or {}, routing=routing)
-
-                    if selected_profile:
-                        item.priority_chain = list(selected_profile.get('priority_chain', []))
-                        dest = FeederUtil.get_profile_destination(selected_profile, item.current_engine_name, item)
-                        item.destination_type = dest.get('type') or ''
-                        item.gdrive_upload_path = dest.get('upload_path', '')
-                        item.gdrive_complete_path = dest.get('complete_path', '')
-                        item.gdrive_remote_id = dest.get('shared_drive_id', '')
-                    else:
-                        enabled_downloaders = [d['name'] for d in FeederUtil.get_downloaders() if d.get('enabled', True)]
-                        if enabled_downloaders:
-                            item.priority_chain = enabled_downloaders
-                        item.destination_type = FeederUtil.get_profile_destination(None, item=item).get('type') or ''
-
-                    err_msg = str(item.error_message or '')
-                    clean_title = item.title[:25]
-
-                    # [소스 경로 없음] 실패 건 복구: CD2 마운트 루트에 실물이 있는지 확인 후 제자리로 이동 및 최종 완료 처리
-                    if '소스 경로 없음' in err_msg or not item.local_path:
-                        cd2_cfg = next((d for d in FeederUtil.get_downloaders() if d.get('engine_type') == 'cd2'), None)
-                        if cd2_cfg:
-                            mount_root = (cd2_cfg.get('cd2_mount_path') or '').strip()
-                            target_fname = item.file_name or item.title
-                            if mount_root and os.path.exists(mount_root) and target_fname:
-                                found_path = None
-                                candidate = os.path.join(mount_root, target_fname)
-                                if os.path.exists(candidate):
-                                    found_path = candidate
-                                else:
-                                    for entry in os.listdir(mount_root):
-                                        FeederUtil.cooperate()
-                                        if entry == target_fname:
-                                            found_path = os.path.join(mount_root, entry)
-                                            break
-
-                                if found_path:
-                                    upload_sub = source_subpath.strip('/')
-                                    target_dir = os.path.join(mount_root, upload_sub) if upload_sub else mount_root
-                                    os.makedirs(target_dir, exist_ok=True)
-                                    final_dest_path = os.path.join(target_dir, target_fname)
-
-                                    if os.path.abspath(found_path) != os.path.abspath(final_dest_path):
-                                        shutil.move(found_path, final_dest_path)
-                                        logger.info(f"[{self.name}] [CD2 복구] 루트 잔여 파일을 수신 경로로 이동 완료: {found_path} -> {final_dest_path}")
-                                    else:
-                                        final_dest_path = found_path
-
-                                    # 파일 실제 용량 반영
-                                    if os.path.isfile(final_dest_path):
-                                        item.file_size = os.path.getsize(final_dest_path)
-                                    else:
-                                        item.file_size = FeederUtil.directory_size(final_dest_path)
-
-                                    item.local_path = final_dest_path
-                                    item.status = 'completed'
-                                    item.completed_time = datetime.now()
-                                    item.error_message = None
-                                    item.last_status_time = None
-                                    db.session.commit()
-                                    logger.info(f"[{self.name}] [CD2 복구] {item.title} 복구 및 최종 완료(completed) 처리 완료")
-                                    return jsonify({'ret': 'success', 'msg': f'[{clean_title}] CD2 마운트 실물 파일을 제자리로 복구하여 최종 완료(completed) 처리했습니다.'})
-
-                    # [업로드 실패] 건 복구: 로컬 스테이징 실물 파일이 보존되어 있는 경우 다운로드 생략 후 업로드 대기열 직행
-                    if item.local_path and os.path.exists(item.local_path):
+                    role = item.download_action()
+                    if role == 'initialize':
+                        return jsonify(TaskDownload.initialize(item_id, req.form.get('profile_name', '').strip()))
+                    if role != 'resume':
+                        return jsonify({'ret': 'fail', 'msg': '초기화 또는 전송 재개 대상이 아닙니다.'})
+                    if (item.upload_state or {}).get('worker') and UploadUtil.transfer_stopped(item_id):
+                        try:
+                            resumed = RemoteWorker.prepare_action(item, 'retry')
+                        except WorkerError as exc:
+                            item.status = 'failed'
+                            item.error_message = '사용자 전송 중단 요청 · 재시도 종료 확인 중'
+                            db.session.commit()
+                            return jsonify({'ret': 'fail', 'msg': str(exc)})
+                        if resumed:
+                            return jsonify({'ret': 'success', 'msg': '완료된 복사를 보존하고 최종 이동을 재개합니다.'})
                         item.status = 'pending_upload'
+                        item.upload_retry_after = None
                         item.error_message = None
-                        item.last_status_time = None
                         db.session.commit()
-                        logger.info(f"[{self.name}] 로컬 스테이징 파일 보존 확인 -> 업로드 대기열(pending_upload)로 즉시 재시도: {item.title}")
-                        return jsonify({'ret': 'success', 'msg': f'[{clean_title}] 보존된 로컬 스테이징 파일을 감지하여 업로드 대기열에 등록했습니다.'})
-
-                    # [체인 소진] 또는 일반 실패 건: 1순위 엔진부터 처음부터 재시작
-                    item.status = 'pending'
-                    item.current_engine_index = 0
-                    item.current_engine_name = None
-                    item.engine_task_id = None
+                        return jsonify({'ret': 'success', 'msg': '이전 전송 종료·임시 경로 정리를 확인했습니다. 새 전송을 대기합니다.'})
+                    elif UploadUtil.transfer_stopped(item_id) and UploadUtil.item_rclone_pid(item_id):
+                        return jsonify({'ret': 'fail', 'msg': '전송 종료 확인 후 재시도해주세요.'})
+                    state = dict(item.upload_state or {})
+                    if item.status in ('local_staging', 'uploading', 'relay_transferring'):
+                        return jsonify({'ret': 'success', 'msg': '진행 중인 전송과 기존 소스 소유권을 유지합니다.'})
+                    if state.get('worker') or state.get('phase') or state.get('cleanup_pending'):
+                        item.status = 'pending_upload'
+                        item.upload_retry_after = None
+                        item.error_message = None
+                        db.session.commit()
+                        return jsonify({'ret': 'success', 'msg': '기존 전송 체크포인트부터 조회·정산·이동을 재개합니다.'})
+                    if state.get('staging_local_path'):
+                        item.status = ('pending_upload' if item.local_path == state['staging_local_path'] and os.path.exists(item.local_path)
+                                       else 'pending_local_staging')
+                    elif state.get('incoming'):
+                        item.status = 'downloaded'
+                    elif state.get('relay_claim_id'):
+                        item.status = 'pending_relay'
+                    else:
+                        return jsonify({'ret': 'fail', 'msg': '재개할 전송 체크포인트가 없습니다.'})
                     item.error_message = None
-                    item.last_status_time = None
+                    item.upload_retry_after = None
                     db.session.commit()
-
-                    chain_desc = ' -> '.join(item.priority_chain) if item.priority_chain else '기본'
-                    logger.info(f"[{self.name}] 다운로드 재시도 대기열 등록 완료: {item.title} (체인: {chain_desc})")
-                    return jsonify({'ret': 'success', 'msg': f'[{clean_title}] 1순위 엔진부터 다운로드를 처음부터 재시작합니다.'})
+                    return jsonify({'ret': 'success', 'msg': '기존 전송 단계에서 재개합니다.'})
 
                 elif action == 'force_fail':
                     UploadUtil.kill_item_rclone(item_id)
@@ -1621,7 +1764,10 @@ class ModuleDownload(PluginModuleBase):
                 try:
                     engine = DownloadUtil.create_engine(downloader_cfg)
                     if engine:
-                        engine.delete_task(item.engine_task_id)
+                        if getattr(engine, 'ENGINE_ID', '') == 'pikpak':
+                            engine.delete_task(item.engine_task_id, item=item)
+                        else:
+                            engine.delete_task(item.engine_task_id)
                 except Exception as ex:
                     logger.debug(f"[{self.name}] 원본 마그넷 삭제 실패 (무시): {ex}")
 

@@ -10,13 +10,13 @@ import threading
 import uuid
 from datetime import datetime, timedelta
 import pytz
-from sqlalchemy import func
+from sqlalchemy import func, select
 
 from .setup import *
 from .model_download import ModelDownload, ModelDownloadStat
 from .util_base import FeederUtil
 from .util_download_activity import DownloadActivity
-from .worker.rclone_logging import redact_log, classify_error, classify_auth_error, FileQuota
+from .worker.rclone_logging import classify_error, classify_auth_error, FileQuota
 
 
 class UploadUtil:
@@ -79,6 +79,97 @@ class UploadUtil:
             pass
 
     @classmethod
+    def item_rclone_pid(cls, item_id):
+        """기존 항목별 PID 기록에서 실제 실행 중인 프로세스만 확인한다."""
+        try:
+            with open(cls._get_pid_file(item_id), encoding='utf-8') as stream:
+                pid = int(stream.read().strip())
+            if pid <= 0:
+                return None
+            os.kill(pid, 0)
+            with open(f'/proc/{pid}/stat', encoding='utf-8') as stream:
+                if stream.read().rsplit(')', 1)[1].split()[0] == 'Z':
+                    return None
+            return pid
+        except (OSError, ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def transfer_stopped(item_id):
+        """다른 실행 세션에서 저장한 개별 전송 중단 요청을 확인한다."""
+        engine = db.engines[ModelDownload.__bind_key__]
+        with engine.connect() as connection:
+            message = connection.execute(select(ModelDownload.error_message).where(
+                ModelDownload.id == item_id)).scalar()
+        return bool(message and message.startswith('사용자 전송 중단'))
+
+    @classmethod
+    def stop_transfer(cls, item):
+        """파일과 소스는 보존하고 해당 전송의 종료만 요청·확인한다."""
+        from .util_remote_worker import RemoteWorker
+        from .remote_worker_client import WorkerError
+        item_id = item.id
+        state = dict(item.upload_state or {})
+        remote = state.get('worker') or {}
+        if item.status == 'completed':
+            return {'ret': 'success', 'msg': '이미 종료/완료된 전송입니다.'}
+        is_remote = bool(item.remote_submission())
+        is_local = (item.status in ('uploading', 'local_staging') or
+                    (item.status in ('downloaded', 'waiting_transporter') and item.destination_type == 'rclone_simple') or
+                    cls.transfer_stopped(item_id)) and not remote and item.destination_type != 'relay'
+        if not is_remote and not (is_local and cls.item_rclone_pid(item_id)):
+            return {'ret': 'fail', 'msg': '확인 가능한 실행 중 전송이 없습니다. 원본 다운로드와 외부 릴레이는 대상이 아닙니다.'}
+        if is_remote:
+            try:
+                job = RemoteWorker.client(remote['endpoint']).job(remote['job_id'])
+                if job:
+                    RemoteWorker._validate_job(remote, job)
+                db.session.refresh(item)
+                if item.status == 'completed':
+                    return {'ret': 'success', 'msg': '이미 종료/완료된 전송입니다.'}
+                if job and job.get('status') == 'completed':
+                    if cls.transfer_stopped(item_id):
+                        item.status = 'pending_upload'
+                        item.error_message = None
+                        db.session.commit()
+                    RemoteWorker._complete_copy(item_id, state, job, None)
+                    return {'ret': 'success', 'msg': '이미 종료/완료된 전송입니다. 완료 체크포인트를 유지합니다.'}
+                if job and job.get('status') in ('failed', 'cancelled') and not cls.transfer_stopped(item_id):
+                    return {'ret': 'fail', 'msg': '이미 종료된 전송입니다. 항목 상태를 다시 조회해주세요.'}
+            except WorkerError as exc:
+                if exc.code == 'configuration':
+                    return {'ret': 'fail', 'msg': str(exc)}
+                # 취소 요청이 유실될 수 있어 아래에 요청 상태를 먼저 남긴다.
+                pass
+        item.status = 'failed'
+        item.completed_time = None
+        item.error_message = '사용자 전송 중단 요청 · 종료 확인 중'
+        db.session.commit()
+        if is_remote:
+            try:
+                job = RemoteWorker.cancel_snapshot(state)
+                RemoteWorker._validate_job(remote, job)
+            except WorkerError as exc:
+                return {'ret': 'fail', 'msg': '중단 요청/종료 확인 중 · ' + str(exc)}
+            db.session.refresh(item)
+            if job['status'] == 'completed':
+                item.status = 'pending_upload'
+                item.error_message = None
+                db.session.commit()
+                RemoteWorker._complete_copy(item_id, state, job, None)
+                return {'ret': 'success', 'msg': '이미 종료/완료된 전송입니다. 완료 체크포인트를 유지합니다.'}
+            cls.settle_usage(item, None, job.get('chargeable_bytes'))
+            item.upload_state = dict(item.upload_state or {}, worker=RemoteWorker.settled_worker(remote, job))
+            db.session.commit()
+            RemoteWorker.acknowledge(dict(item.upload_state or {}))
+        elif not cls.kill_item_rclone(item_id):
+            return {'ret': 'fail', 'msg': '중단 요청/종료 확인 중 · 전송 프로세스 종료를 확인하지 못했습니다.'}
+        db.session.refresh(item)
+        item.error_message = '사용자 전송 중단 · 파일 보존, 수동 재시도 가능'
+        db.session.commit()
+        return {'ret': 'success', 'msg': '해당 전송을 중단했습니다. 콘텐츠·원본·임시 파일은 보존했습니다.'}
+
+    @classmethod
     def kill_item_rclone(cls, item_id):
         """특정 작업의 백그라운드 Rclone 프로세스를 즉시 강제 종료"""
         if not item_id:
@@ -100,10 +191,16 @@ class UploadUtil:
                     pass
                 except Exception as ex:
                     logger.debug(f"[UploadUtil] 프로세스 종료 예외: {ex}")
-                logger.info(f"[UploadUtil] 중단된 작업({item_id})의 Rclone 프로세스(PID: {pid}) 강제 종료 완료")
+                for _ in range(20):
+                    if cls.item_rclone_pid(item_id) != pid:
+                        logger.info(f"[UploadUtil] 중단된 작업({item_id})의 Rclone 프로세스(PID: {pid}) 종료 확인")
+                        return True
+                    time.sleep(.1)
+                return False
         finally:
-            cls.unregister_rclone_pid(item_id)
-            FeederUtil.clear_rclone_progress(item_id)
+            if not cls.item_rclone_pid(item_id):
+                cls.unregister_rclone_pid(item_id)
+                FeederUtil.clear_rclone_progress(item_id)
 
     @staticmethod
     def rclone_stats_options():
@@ -111,20 +208,51 @@ class UploadUtil:
         return ['--stats', '1s', '--stats-log-level', 'INFO', '--use-json-log', '--log-level', 'INFO']
 
     @staticmethod
-    def run_rclone(cmd: list[str], description: str = "", log_output: bool = True, item_id=None, file_size=None, watchdog_timeout: int = None, execution_timeout: float = None, quota=None) -> tuple[bool, str]:
+    def _rclone_transfer_source_type(cmd):
+        if len(cmd) < 2:
+            return None
+        command = cmd[1]
+        if command == 'copyurl':
+            return 'http_url'
+        # Directory moves used for cleanup and publication aren't source transfers.
+        if command not in ('copy', 'copyto', 'moveto') or len(cmd) < 4:
+            return None
+        if len(cmd) >= 5 and cmd[-3] == '--':
+            source = cmd[-2]
+        elif not cmd[2].startswith('-') and not cmd[3].startswith('-'):
+            source = cmd[2]
+        else:
+            return None
+        if not source or re.search(r'[\x00-\x1f\x7f]', source):
+            return None
+        if re.fullmatch(r'[A-Za-z0-9_-]+:(?!//).+', source):
+            return 'rclone_remote'
+        if ':' not in source.split('/', 1)[0]:
+            return 'local_file'
+        return None
+
+    @staticmethod
+    def run_rclone(cmd: list[str], description: str = "", log_output: bool = True, item_id=None, file_size=None, watchdog_timeout: int = None, execution_timeout: float = None, quota=None, log_observer=None, sensitive_values=()) -> tuple[bool, str]:
         """Rclone 서브프로세스 실행 및 실시간 출력/전송률 캡처"""
         env = os.environ.copy()
-        safe_description = redact_log(description)
+        source_type = UploadUtil._rclone_transfer_source_type(cmd) if item_id else None
+        transfer_details = {'transfer_source_type': source_type} if source_type else {}
+
+        safe_description = str(description)
+        redact = None
+        if len(cmd) > 1 and cmd[1] == 'copyurl':
+            from .worker.rclone_logging import redact_url_error
+            redact = lambda text: redact_url_error(text, sensitive_values)
 
         def report_failure(message, lines=()):
             summary = f'작업 {item_id} · ' if item_id else ''
-            summary += f'{safe_description}: {redact_log(message)}'
-            logger.error('[Rclone] %s', summary)
+            summary += f'{safe_description}: {str(message)}'
+            logger.error('[Rclone] 작업 %s · %s: %s', item_id or '—', str(description), str(message))
             DownloadActivity.record('Rclone 오류', summary, 'error')
-            for line in list(dict.fromkeys(lines))[-8:]:
-                safe_line = redact_log(line)
-                logger.error('[Rclone Error] %s: %s', safe_description, safe_line)
-                DownloadActivity.record('Rclone 오류', f'작업 {item_id} · {safe_line}' if item_id else safe_line, 'error')
+            if lines:
+                detail = ''.join(lines)
+                logger.error('[Rclone Error] %s:\n%s', description, detail)
+                DownloadActivity.record('Rclone 오류', detail, 'error')
 
         if log_output and description:
             size_text = f" ({UploadUtil.format_bytes(file_size)})" if file_size else ""
@@ -135,6 +263,8 @@ class UploadUtil:
         try:
             if item_id:
                 from .util_block import DownloadBlock
+                if UploadUtil.transfer_stopped(item_id):
+                    return False, '사용자 전송 중단'
                 if DownloadBlock.stopped(item_id):
                     return False, '차단 또는 취소된 작업입니다.'
             proc = subprocess.Popen(
@@ -161,7 +291,7 @@ class UploadUtil:
 
             if item_id:
                 UploadUtil.register_rclone_pid(item_id, proc.pid)
-                if DownloadBlock.stopped(item_id):
+                if DownloadBlock.stopped(item_id) or UploadUtil.transfer_stopped(item_id):
                     proc.kill()
                     proc.communicate()
                     return False, '차단 또는 취소된 작업입니다.'
@@ -188,14 +318,18 @@ class UploadUtil:
             output_lines = []
             for line in iter(proc.stdout.readline, ''):
                 FeederUtil.cooperate()
-                line = line.strip()
+                raw_line = redact(line) if redact else line
+                line = line.rstrip('\r\n')
                 if not line:
+                    output_lines.append(raw_line)
                     continue
                 try:
                     entry = json.loads(line)
                 except (ValueError, TypeError):
                     entry = None
                 if isinstance(entry, dict):
+                    if log_observer is not None:
+                        log_observer(entry)
                     if quota is not None:
                         quota.observe(entry)
                     stats = entry.get('stats')
@@ -211,36 +345,38 @@ class UploadUtil:
                                 'downloaded_bytes': transferred, 'total_bytes': total,
                                 'download_speed': speed,
                                 'speed_str': FeederUtil.format_bytes(speed) + '/s',
-                                'eta': '' if stats.get('eta') is None else str(stats['eta'])})
+                                'eta': '' if stats.get('eta') is None else str(stats['eta']),
+                                **transfer_details})
                         # 매초 통계는 누적하지 않고 실제 오류만 종료 요약에 남긴다.
                         if stats.get('lastError'):
-                            error = redact_log(stats['lastError'])
+                            error = str(stats['lastError'])
+                            if redact:
+                                error = redact(error)
                             if error not in output_lines:
-                                output_lines.append(error)
-                        if str(entry.get('level', '')).lower() in ('error', 'critical', 'fatal', 'warning'):
-                            output_lines.append(line)
-                            if log_output:
-                                logger.error('[Rclone Error] %s: %s', safe_description, redact_log(line))
+                                output_lines.append(error + '\n')
+                                logger.error('[Rclone Error] %s: %s', str(description), error)
+                        level = str(entry.get('level', '')).lower()
+                        if level in ('error', 'critical', 'fatal', 'warning', 'notice'):
+                            output_lines.append(raw_line)
+                            if level in ('warning', 'notice'):
+                                logger.warning('[Rclone Log] %s: %s', description, raw_line)
+                            else:
+                                logger.error('[Rclone Error] %s: %s', description, raw_line)
                         continue
-                    output_lines.append(line)
-                    if log_output and str(entry.get('level', '')).lower() in ('error', 'critical', 'fatal', 'warning'):
-                        logger.error('[Rclone Error] %s: %s', safe_description, redact_log(line))
+                    output_lines.append(raw_line)
+                    level = str(entry.get('level', '')).lower()
+                    if level in ('warning', 'notice'):
+                        logger.warning('[Rclone Log] %s: %s', description, raw_line)
+                    elif level in ('error', 'critical', 'fatal'):
+                        logger.error('[Rclone Error] %s: %s', description, raw_line)
                     continue
-                output_lines.append(line)
+                output_lines.append(raw_line)
 
-                # 실제 전송용 실행 시에만 에러/경고 출력 (lsjson 등 단순 검사 시 오탐 차단)
-                if log_output:
-                    line_lower = line.lower()
-                    has_error_level = bool(re.match(r'^\s*(?:error|fatal)\s*:', line_lower))
-                    has_failure_phrase = any(phrase in line_lower for phrase in (
-                        'failed to', 'permission denied', 'quota exceeded',
-                        'rate limit', 'authentication failed', '403 forbidden'
-                    ))
-                    is_progress_line = bool(re.search(r'\d+(?:\.\d+)?\s*[kmgt]?ib\s*/', line_lower))
-                    if (has_error_level or has_failure_phrase) and not is_progress_line and 'directory not found' not in line_lower:
-                        logger.error('[Rclone Error] %s: %s', safe_description, redact_log(line))
-                    elif re.match(r'^\s*(?:warning|notice)\s*:', line_lower):
-                        logger.info('[Rclone Log] %s: %s', safe_description, redact_log(line))
+                line_lower = line.lower()
+                if re.search(r'\b(?:error|fatal|critical)\b|failed to|permission denied|quota exceeded|rate limit|authentication failed|403 forbidden', line_lower):
+                    logger.error('[Rclone Error] %s: %s', description, raw_line)
+                elif re.search(r'\b(?:warning|notice)\b', line_lower):
+                    logger.warning('[Rclone Log] %s: %s', description, raw_line)
 
                 # Rclone --stats-one-line 실시간 전송률 정밀 파싱
                 if "%" in line:
@@ -266,39 +402,43 @@ class UploadUtil:
                                 'download_speed': speed_bytes,
                                 'downloaded_bytes': trans_bytes,
                                 'total_bytes': UploadUtil.parse_size_bytes(total_str) if total_str else (file_size or 0),
-                                'eta': eta_val
+                                'eta': eta_val,
+                                **transfer_details,
                             }, action='update')
 
             transfer_started.set()
             proc.stdout.close()
             proc.wait()
-            full_output = '\n'.join(output_lines)
+            if log_observer is not None:
+                log_observer({'rclone_exit_code': proc.returncode})
+            full_output = ''.join(output_lines)
 
             if execution_expired.is_set():
                 if log_output:
-                    report_failure('원격 유지보수 실행 시간 만료', output_lines[-8:])
-                return False, "원격 유지보수 실행 시간 만료 (다음 주기에 재확인)"
+                    report_failure('원격 유지보수 실행 시간 만료', output_lines)
+                return False, "원격 유지보수 실행 시간 만료 (다음 주기에 재확인)\n" + full_output
 
             if killed_by_watchdog[0]:
                 err_msg = f"{watchdog_timeout}초간 데이터 전송 시작 불가 (무반응 타임아웃 강제 종료)"
                 if log_output:
-                    report_failure(err_msg, output_lines[-8:])
-                return False, err_msg
+                    report_failure(err_msg, output_lines)
+                return False, err_msg + '\n' + full_output
 
             if proc.returncode == 0:
                 if log_output and description:
                     logger.info(f"[Rclone] 성공: {safe_description}")
                 return True, full_output
 
-            filtered = [line for line in output_lines if re.search(
-                r'\b(?:error|critical|fatal|notice|failed)\b', line, re.IGNORECASE)]
-            if log_output:
-                report_failure(f'종료 코드 {proc.returncode}', filtered or output_lines[-8:])
+            report_failure(f'종료 코드 {proc.returncode}', output_lines)
             return False, full_output
         except Exception as ex:
-            message = redact_log(ex)
+            message = str(ex)
+            if redact:
+                message = redact(message)
             if log_output:
-                report_failure(f'실행 예외: {message}')
+                report_failure(f'실행 예외: {type(ex).__name__}: {message}')
+            else:
+                logger.error('[Rclone Error] %s: %s: %s', str(description), type(ex).__name__, message)
             return False, message
         finally:
             if deadline_timer is not None:
@@ -664,34 +804,17 @@ class UploadUtil:
             return False
         from .util_download import DownloadUtil
         engine = DownloadUtil.create_engine(cfg) if cfg else None
-        if item.engine_task_id:
-            deleted = False
-            reason = '엔진 객체 없음'
-            try:
-                if engine:
-                    deleted = engine.delete_task(item.engine_task_id) is True
-                    reason = '삭제 성공 응답 미확인'
-            except Exception as exc:
-                reason = '삭제 예외: ' + type(exc).__name__
-            if not deleted:
-                logger.warning('[UploadUtil] 작업 %s · 엔진 %s: %s · %s', item.id,
-                    item.current_engine_name, reason, 'ID와 유예 시각 보존' if is_ad else '기존 정책에 따라 엔진 전환 진행')
-                if is_ad:
-                    return False
+        from .task_download import TaskDownload
+        if TaskDownload._owns_download_source(item):
+            if not engine or not TaskDownload.release_download_source(item, engine):
+                return False
         previous = item.current_engine_name
-        item.current_engine_index = (item.current_engine_index or 0) + 1
-        remaining = item.current_engine_index < len(item.priority_chain or [])
-        item.status = 'pending' if remaining else 'failed'
-        item.engine_task_id = None
-        item.current_engine_name = None
-        item.engine_added_time = None
-        item.remote_missing_since = None
-        item.local_path = None
-        FeederUtil.clear_transfer_state(item)
-        item.gdrive_account = None
-        item.upload_retry_after = None
-        item.source_unavailable_since = None
         detail = item.error_message or ''
+        next_index = TaskDownload._pending_engine_index(item, previous) + 1
+        TaskDownload._set_pending_engine_index(item, next_index)
+        FeederUtil.reset_download_attempt(item)
+        remaining = next_index < len(item.priority_chain or [])
+        item.status = 'pending' if remaining else 'failed'
         item.error_message = f'[{previous}] 원본 다운로드 불가 {hours:g}시간 지속 · ' + (
             '다음 엔진으로 전환' if remaining else '다음 엔진 없음: 최종 실패') + '\n' + detail
         db.session.commit()
@@ -737,6 +860,10 @@ class UploadUtil:
     def transfer_failed(cls, item_id, message, manager=None, amount=None, retry_status='pending_upload', structured_type=None, worker_error=None, source_operation=False):
         """오류 분류·시도 정산·공간 회수·엔진 대기를 순서대로 적용한다."""
         item = db.session.get(ModelDownload, item_id)
+        if cls.transfer_stopped(item_id):
+            if item:
+                cls.settle_usage(item, manager, amount)
+            return False
         if not item or item.status in ('blocked', 'cancelled', 'completed'):
             return False
         cls.settle_usage(item, manager, amount)
@@ -749,6 +876,7 @@ class UploadUtil:
             text = str(message or '').lower()
             network = re.search(r'timeout|timed out|connection reset|\beof\b|connection refused|network is unreachable', text)
             definite_source = re.search(r'(?:failed to open source object|error opening source)[^\n]*(?:\b404\b|not found|server not allowed)', text)
+            definite_source = definite_source or re.search(r'copyurl failed:\s*404\b', text)
             definite_source = definite_source or ('alldebrid' in text and ('not found' in text or 'server not allowed' in text))
             if network and not definite_source:
                 # 소스 열기라는 접두사만으로 일반 연결 단절을 AD 원본 불가로 확정하지 않는다.
@@ -760,7 +888,7 @@ class UploadUtil:
             logger.warning('[UploadUtil] 작업 %s: 구조화 오류 유형과 원문 분류가 다릅니다 (%s/%s). 보수적으로 보류합니다.', item_id, safe_type, error_type)
             error_type = 'UNKNOWN_ERROR'
         item.transfer_error_type = error_type
-        item.error_message = f'[{error_type}] ' + redact_log(message, limit=3500)
+        item.error_message = str(message)
         item.last_status_time = datetime.now()
         cfg = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
         if error_type == 'SOURCE_UNAVAILABLE':
@@ -789,7 +917,7 @@ class UploadUtil:
         db.session.commit()
         if manager and error_type == 'DRIVE_RATE_LIMIT' and state.get('uses_pool'):
             manager.block_account(state['account'], is_rate_limit=True)
-        DownloadActivity.record('업로드 오류', f'작업 #{item_id} · {error_type} · {redact_log(message)}', 'warning')
+        DownloadActivity.record('업로드 오류', f'작업 #{item_id} · {error_type} · {str(message)}', 'warning')
         if not cls.recover_copy_failure(item_id):
             DownloadActivity.record('업로드 복구', f'작업 #{item_id} · 잔여 파일 회수 대기: 해당 계정 재배정 보류', 'warning')
             return False
@@ -1073,7 +1201,7 @@ class UploadUtil:
             if not success:
                 if 'directory not found' not in out.lower():
                     all_ok = False
-                    logger.warning(f'[UploadUtil] 잔여 파일 목록 조회 실패: {root}: {out[:300]}')
+                    logger.warning(f'[UploadUtil] 잔여 파일 목록 조회 실패: {root}: {out}')
                     DownloadActivity.record('사전 정리', f'드라이브 {index}/{len(drives)} 목록 조회 실패 · 새 업로드를 보류합니다.', 'warning')
                 continue
             try:
@@ -1111,7 +1239,7 @@ class UploadUtil:
                     '리모트 잔여 파일 최종 경로 복구', execution_timeout=60)
                 if not success:
                     all_ok = False
-                    logger.warning(f'[UploadUtil] 원격 잔여 파일 이동 미완료: {source}: {out[:300]}')
+                    logger.warning(f'[UploadUtil] 원격 잔여 파일 이동 미완료: {source}: {out}')
                 else:
                     moved += 1
                     files.difference_update(matched)
@@ -1163,7 +1291,7 @@ class UploadUtil:
                 continue
             if not success and 'directory not found' not in out.lower():
                 all_ok = False
-                logger.warning(f'[UploadUtil] Drive 임시 업로드 경로의 빈 폴더 정리 실패: {parent}: {out[:300]}')
+                logger.warning(f'[UploadUtil] Drive 임시 업로드 경로의 빈 폴더 정리 실패: {parent}: {out}')
             else:
                 cleaned += 1
         if checked != len(cleanups):
@@ -1241,7 +1369,7 @@ class UploadUtil:
                    '--drive-server-side-across-configs', '--drive-use-trash=false'] + conf_args
             success, out = cls.run_rclone(cmd, f'이동 실패 잔여 파일 최종 경로 복구: {folder}', execution_timeout=60, item_id=item_id)
             if not success:
-                logger.warning(f'[UploadUtil] 원격 잔여 파일 복구 실패: {out[:200]}')
+                logger.warning(f'[UploadUtil] 원격 잔여 파일 복구 실패: {out}')
                 all_ok = False
             else:
                 moved_any = True
@@ -1265,8 +1393,23 @@ class UploadUtil:
         is_remote = bool(source and ':' in source and not source.startswith('/'))
         if is_remote:
             conf = state.get('rclone_conf') or P.ModelSetting.get('download_rclone_conf_path') or FeederUtil.load_yaml().get('rclone', {}).get('conf_path', '')
+            probe_source = source
+            if source.startswith('cd2:/'):
+                from .util_download import DownloadUtil
+                config = FeederUtil.get_downloader_by_name(item.current_engine_name) or {}
+                if config.get('engine_type') == 'cd2':
+                    engine = DownloadUtil.create_engine(config)
+                    try:
+                        probe_source = engine.webdav_source(source) if engine else ''
+                    except ValueError:
+                        probe_source = ''
+                    error = engine.webdav_config_error(conf) if probe_source else 'CD2 완료 원본 경로 확인 대기'
+                    if error:
+                        item.error_message = error
+                        db.session.commit()
+                        return False
             db.session.remove()
-            exists = cls._remote_path_exists(source, ['--config', conf])
+            exists = cls._remote_path_exists(probe_source, ['--config', conf])
             if exists is None:
                 return False
         else:
@@ -1307,6 +1450,8 @@ class UploadUtil:
         if cfg.get('engine_type') != 'alldebrid' or str(item.local_path or '').startswith('/'):
             return True
         engine = DownloadUtil.create_engine(cfg)
+        if DownloadUtil.direct_url_enabled(engine, item):
+            return True
         path = engine.resolved_source(item.engine_task_id, item.infohash) if engine and hasattr(engine, 'resolved_source') else ''
         if not path:
             return False
@@ -1321,6 +1466,8 @@ class UploadUtil:
     @classmethod
     def execute_upload(cls, item: ModelDownload, manager: AccountManager) -> bool:
         """소스를 업로드하고, 영속화한 체크포인트부터 원격 이동과 정리를 수행한다."""
+        if cls.transfer_stopped(item.id):
+            return False
         if item.status != 'completed' and FeederUtil.item_engine_disabled(item):
             return False
         if item.status == 'pending_upload':
@@ -1341,13 +1488,28 @@ class UploadUtil:
         if (item.upload_state or {}).get('phase') == 'copying':
             return cls.transfer_failed(item.id, '이전 업로드 실행이 중단되어 잔여 파일을 먼저 복구합니다.', manager)
 
-        if not cls.resolve_ad_source(item):
+        from .util_download import DownloadUtil
+        if not DownloadUtil.ensure_pikpak_source(item):
+            return False
+
+        rclone_cfg = FeederUtil.load_yaml().get('rclone', {})
+        rclone_conf = P.ModelSetting.get('download_rclone_conf_path') or rclone_cfg.get('conf_path', '')
+        is_cd2 = (FeederUtil.get_downloader_by_name(item.current_engine_name) or {}).get('engine_type') == 'cd2'
+        if is_cd2:
+            error = DownloadUtil.prepare_cd2_source(item, host_conf=rclone_conf)
+            if error:
+                item.error_message = error
+                db.session.commit()
+                return False
+        direct_engine = DownloadUtil.direct_url_engine(item)
+        if not direct_engine and not cls.resolve_ad_source(item):
             item.error_message = 'AllDebrid 원본 경로 확인 대기: 다음 실행에서 다시 조회합니다.'
             db.session.commit()
             return False
         local_path = item.local_path
-        is_remote_source = bool(local_path and not os.path.exists(local_path) and (':' in local_path or local_path.startswith(('http://', 'https://'))))
-        if not local_path or (not is_remote_source and not os.path.exists(local_path)):
+        is_remote_source = bool(direct_engine or (local_path and ':' in local_path and
+            (not os.path.isabs(local_path) if is_cd2 else not os.path.exists(local_path))))
+        if not direct_engine and (not local_path or (not is_remote_source and not os.path.exists(local_path))):
             item.status = 'failed'
             item.error_message = '소스 경로 없음'
             db.session.commit()
@@ -1356,9 +1518,9 @@ class UploadUtil:
         from .util_download import DownloadUtil
         folder_name = DownloadUtil.reserve_output_folder(item)
         item.file_name = folder_name
-        rclone_cfg = FeederUtil.load_yaml().get('rclone', {})
-        rclone_conf = P.ModelSetting.get('download_rclone_conf_path') or rclone_cfg.get('conf_path', '')
-        if is_remote_source:
+        if direct_engine or (is_cd2 and is_remote_source):
+            fsize = item.file_size or 0
+        elif is_remote_source:
             fsize = item.file_size or cls.get_remote_size(local_path, rclone_conf)
         elif os.path.isfile(local_path):
             fsize = os.path.getsize(local_path)
@@ -1455,24 +1617,31 @@ class UploadUtil:
             cmd.extend(FeederUtil.get_rclone_transfer_options())
             cmd.extend(cls.rclone_stats_options())
             from .util_block import DownloadBlock
-            quota = FileQuota.inspect_source(['rclone', 'lsjson', local_path, '--recursive', '--files-only',
-                '--no-modtime', '--no-mimetype', '--config', rclone_conf,
-                '--retries', '1', '--low-level-retries', '1'] + FeederUtil.get_rclone_exclude_options(),
-                stopped=lambda: DownloadBlock.stopped(item_id))
             if FeederUtil.item_engine_disabled(db.session.get(ModelDownload, item_id)):
                 return False
-            success, out = cls.run_rclone(cmd, f'업로드 {folder_name}', item_id=item_id, file_size=fsize,
-                                          watchdog_timeout=300, quota=quota)
+            if direct_engine:
+                success, out, quota = DownloadUtil.copy_direct_urls(db.session.get(ModelDownload, item_id),
+                    dest_incoming, ['--config', rclone_conf] + impersonate_arg +
+                    FeederUtil.get_rclone_transfer_options() + cls.rclone_stats_options(),
+                    f'업로드 {folder_name}', watchdog_timeout=300)
+            else:
+                quota = FileQuota.inspect_source(['rclone', 'lsjson', local_path, '--recursive', '--files-only',
+                    '--no-modtime', '--no-mimetype', '--config', rclone_conf,
+                    '--retries', '1', '--low-level-retries', '1'] + FeederUtil.get_rclone_exclude_options(),
+                    stopped=lambda: DownloadBlock.stopped(item_id))
+                success, out = cls.run_rclone(cmd, f'업로드 {folder_name}', item_id=item_id, file_size=fsize,
+                                              watchdog_timeout=300, quota=quota)
             item = db.session.query(ModelDownload).filter_by(id=item_id).first()
             if item:
                 cls.settle_usage(item, manager, quota.charged_bytes())
-            if not item or item.status != 'uploading':
+            if not item or item.status != 'uploading' or cls.transfer_stopped(item_id):
                 return False
             if FeederUtil.item_engine_disabled(item):
                 return False
 
             if not success:
-                return cls.transfer_failed(item_id, out, manager, quota.charged_bytes(), source_operation=is_remote_source)
+                return cls.transfer_failed(item_id, out, manager, quota.charged_bytes(),
+                    source_operation=is_remote_source and (not direct_engine or quota.fallback_quota is not None))
 
             state = dict(item.upload_state or {})
             state['phase'] = 'uploaded'
@@ -1490,14 +1659,14 @@ class UploadUtil:
     @classmethod
     def _mark_move_failure(cls, item_id, message: str, status: str = 'move_failed'):
         from .util_block import DownloadBlock
-        if DownloadBlock.stopped(item_id):
+        if DownloadBlock.stopped(item_id) or cls.transfer_stopped(item_id):
             db.session.rollback()
             db.session.remove()
             return
         item = db.session.query(ModelDownload).filter_by(id=item_id).first()
         if item and item.status not in ['cancelled', 'completed', 'blocked']:
             item.status = status
-            item.error_message = redact_log(message, limit=3600)
+            item.error_message = str(message)
             item.last_move_attempt_time = datetime.now()
             item.last_status_time = datetime.now()
             db.session.commit()
@@ -1507,6 +1676,8 @@ class UploadUtil:
     def resume_upload(cls, item, manager: AccountManager, account_reserved: bool = False) -> bool:
         """완료된 업로드는 다시 복사/과금하지 않고 원격 이동 또는 원본 정리만 재개한다."""
         item_id = item if isinstance(item, int) else item.id
+        if cls.transfer_stopped(item_id):
+            return False
         item = db.session.query(ModelDownload).filter_by(id=item_id).first()
         if not item or item.status in ['cancelled', 'failed', 'blocked']:
             db.session.remove()
@@ -1529,6 +1700,8 @@ class UploadUtil:
         db.session.remove()
 
         def save_phase(phase):
+            if cls.transfer_stopped(item_id):
+                return False
             target = db.session.query(ModelDownload).filter_by(id=item_id).first()
             if not target or target.status in ['cancelled', 'failed', 'completed', 'blocked']:
                 db.session.remove()
@@ -1573,10 +1746,12 @@ class UploadUtil:
                     if attempt < 3:
                         time.sleep(attempt * 3)
                 if not moved:
-                    cls._mark_move_failure(item_id, f'서버사이드 이동 실패: {out.strip()[:150]}')
+                    cls._mark_move_failure(item_id, f'서버사이드 이동 실패: {out}')
                     return False
 
             # moved 체크포인트는 원본 정리 실패 시에도 보존하므로 재시도 때 이동을 반복하지 않는다.
+            if cls.transfer_stopped(item_id):
+                return False
             if FeederUtil.item_engine_disabled(db.session.get(ModelDownload, item_id)):
                 return False
             local_path = state['local_path']
@@ -1592,6 +1767,8 @@ class UploadUtil:
 
             downloader_cfg = FeederUtil.get_downloader_by_name(state['engine_name'])
             cleanup_warning = None
+            if cls.transfer_stopped(item_id):
+                return False
             if downloader_cfg and state['engine_task_id']:
                 try:
                     from .util_download import DownloadUtil
@@ -1599,9 +1776,10 @@ class UploadUtil:
                     if engine and getattr(engine, 'ENGINE_ID', '') == 'pikpak':
                         target = db.session.get(ModelDownload, item_id)
                         cleaned, warning = engine.delete_completed_source(state['engine_task_id'],
-                            FeederUtil.get_download_source_subpath(target), local_path if state['is_remote_source'] else None)
+                            FeederUtil.get_download_source_subpath(target),
+                            local_path if state['is_remote_source'] and not str(local_path).startswith('direct-url:') else None, item=target)
                         if cleaned:
-                            engine.delete_task(state['engine_task_id'])
+                            engine.delete_task(state['engine_task_id'], item=target)
                         else:
                             cleanup_warning = '업로드 완료 · PikPak 원본 정리 보류: ' + warning
                             logger.warning('[UploadUtil] 작업 #%s %s', item_id, cleanup_warning)
@@ -1610,6 +1788,8 @@ class UploadUtil:
                 except Exception as ex:
                     logger.debug(f'[UploadUtil] 다운로더 히스토리 삭제 실패 (무시): {ex}')
             item = db.session.query(ModelDownload).filter_by(id=item_id).first()
+            if cls.transfer_stopped(item_id):
+                return False
             if not item or item.status in ['cancelled', 'failed', 'completed', 'blocked']:
                 return bool(item and item.status == 'completed')
             item.status = 'completed'
